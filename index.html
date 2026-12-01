@@ -18,7 +18,7 @@ canvas{display:block;width:100vw;height:100vh;object-fit:contain;image-rendering
 const RAMSZ=16<<20, DISK=64<<20, CPS=200000, CPMS=CPS*30/1000;
 const ram=new ArrayBuffer(RAMSZ), M8=new Uint8Array(ram), M32=new Uint32Array(ram);
 const disk=new Uint8Array(DISK), vram=new Uint32Array(3600), DR=new Int32Array(4), kb=[];
-const cpu={r:new Int32Array(16),pc:0,cyc:0,halted:false,req:0};
+const cpu={r:new Int32Array(16),pc:0,cyc:0,halted:false,req:0,ie:0,epc:0,iv:0,tper:0,tn:Infinity,tp:0,end:0};
 const AB=typeof Arbiter!=='undefined'?Arbiter:null;
 const UNAME=String(AB&&AB.username&&AB.username!='N/A'?AB.username:'guest').replace(/[^\x21-\x7e]/g,'_').slice(0,24);
 function toast(p){let t='';for(p>>>=0;p<RAMSZ&&M8[p]&&t.length<140;p++)t+=String.fromCharCode(M8[p]);try{AB&&AB.toast&&AB.toast(t)}catch(e){}}
@@ -27,7 +27,7 @@ let cur=0, ROMW=new Uint32Array(1024);
 const rd=a=>{a>>>=0;if(a<RAMSZ)return M32[a>>2];
  switch(a>>>16){
   case 0xF000:return vram[(a&0xFFFF)>>2];
-  case 0xF001:switch(a&255){case 0:return kb.shift()||0;case 4:return(cpu.cyc/CPMS)|0;case 12:return cpu.cyc|0;case 16:return cur}return 0;
+  case 0xF001:switch(a&255){case 0:return kb.shift()||0;case 4:return(cpu.cyc/CPMS)|0;case 12:return cpu.cyc|0;case 16:return cur;case 32:{const v=(cpu.tp?1:0)|(kb.length?2:0);cpu.tp=0;return v}}return 0;
   case 0xF003:return[RAMSZ,DISK>>10,CPMS,1][(a&15)>>2]|0;
   case 0xF004:{let w=0;for(let k=0;k<4;k++)w|=(UNAME.charCodeAt((a&0xFF)+k)||0)<<(8*k);return w}
   case 0xF100:return ROMW[(a&0xFFF)>>2]|0}
@@ -35,7 +35,7 @@ const rd=a=>{a>>>=0;if(a<RAMSZ)return M32[a>>2];
 const wr=(a,v)=>{a>>>=0;if(a<RAMSZ){M32[a>>2]=v;return}
  const h=a>>>16,o=a&255;
  if(h==0xF000)vram[(a&0xFFFF)>>2]=v;
- else if(h==0xF001){if(o==8)cpu.req=v;else if(o==16)cur=v;else if(o==20)toast(v)}
+ else if(h==0xF001){if(o==8)cpu.req=v;else if(o==16)cur=v;else if(o==20)toast(v);else if(o==24)cpu.iv=v>>>0;else if(o==28){cpu.tper=v;cpu.tn=v?cpu.cyc+v*CPMS:Infinity}}
  else if(h==0xF002){DR[o>>2]=v;if(o==12)dma()}};
 const rb=a=>{a>>>=0;return a<RAMSZ?M8[a]:(rd(a&~3)>>>((a&3)*8))&255};
 const wb=(a,v)=>{a>>>=0;if(a<RAMSZ)M8[a]=v};
@@ -45,6 +45,8 @@ function fault(pc,i){cpu.halted=true;
  [...' CPU FAULT: illegal instruction 0x'+(i>>>0).toString(16)+' at pc=0x'+pc.toString(16)+' '].forEach((c,k)=>vram[3520+k]=0x4F00|c.charCodeAt(0))}
 
 function step(){
+ if(cpu.cyc>=cpu.tn){cpu.tp=1;cpu.tn+=cpu.tper*CPMS}
+ if(cpu.ie&&(cpu.tp||kb.length)){cpu.epc=cpu.pc;cpu.ie=0;cpu.pc=cpu.iv}
  const r=cpu.r,pc=cpu.pc,i=rd(pc),op=i>>>24,d=(i>>>20)&15,a=(i>>>16)&15,im=(i<<16)>>16,hi=op>>4,f=op&15;
  let n=(pc+4)>>>0;
  if((hi==1||hi==2)&&f<10){
@@ -67,13 +69,15 @@ function step(){
   case 0x44:r[14]=n;n+=im*4;break;
   case 0x45:n+=im*4;break;
   case 0x46:n=r[a];break;
+  case 0x50:cpu.ie=1;break;case 0x51:cpu.ie=0;break;case 0x52:n=cpu.epc;cpu.ie=1;break;
+  case 0x53:if(!(cpu.tp||kb.length)){n=pc;cpu.cyc=Math.min(cpu.tn,cpu.end)-1}break;
   case 0xFF:cpu.halted=true;break;
   default:fault(pc,i);return}
  r[0]=0;cpu.pc=n>>>0;cpu.cyc++}
 
 // ===== Assembler (builds the boot ROM and the kernel image) =====
 const K={VRAM:0xF0000000,KBD:0xF0010000,TICK:0xF0010004,SYS:0xF0010008,CYC:0xF001000C,CUR:0xF0010010,
- DREG:0xF0020000,IRAM:0xF0030000,IDSK:0xF0030004,IKHZ:0xF0030008,ICPU:0xF003000C,UNAME:0xF0040000,TOAST:0xF0010014};
+ DREG:0xF0020000,IRAM:0xF0030000,IDSK:0xF0030004,IKHZ:0xF0030008,ICPU:0xF003000C,UNAME:0xF0040000,TOAST:0xF0010014,IVEC:0xF0010018,TPER:0xF001001C,CAUSE:0xF0010020,DIRB:0x20000,FBUF:0x30000};
 const F=['add','sub','and','or','xor','shl','shr','mul','div','mod'];
 function asm(src,base){
  const sym={...K},st=[];let ad=base;
@@ -106,6 +110,7 @@ function asm(src,base){
   else if(o=='ret')w=W(0x46,0,14,0);
   else if(o=='hlt')w=W(0xFF,0,0,0);
   else if(o=='nop')w=0;
+  else if(o=='ei')w=W(0x50,0,0,0);else if(o=='di')w=W(0x51,0,0,0);else if(o=='iret')w=W(0x52,0,0,0);else if(o=='wfi')w=W(0x53,0,0,0);
   else throw Error('asm: unknown op '+o);
   dv.setUint32(at,w,true)}
  return out}
@@ -136,21 +141,127 @@ const D=[],s=t=>(D.push(`s${D.length}: .asciz ${JSON.stringify(t)}`),'s'+(D.leng
 const P=t=>`li r1,${s(t)}\ncall puts\n`;
 const C=n=>`li r2,col\nli r3,${n}\nsw r3,r2,0\n`;
 const Q=(k,d=1)=>`li r1,${k}\nlw r1,r1,0\nli r2,${d}\ndiv r1,r1,r2\ncall pdec\n`;
+const DIO=(l,a,c)=>`li r1,${l}\nli r2,${a}\nli r3,${c}\ncall dio\n`;
 const CMD=[['help','list commands'],['echo','print arguments'],['clear','clear the screen'],['uname','system information'],
  ['cpuinfo','CPU details'],['free','RAM size'],['df','storage size'],['uptime','time since boot'],
- ['cycles','CPU cycles executed'],['whoami','current user'],['hostname','machine name'],['toast','show an Arbiter toast: toast <text>'],['reboot','restart the machine'],['halt','power off'],['quit','exit to Arbiter']];
+ ['cycles','CPU cycles executed'],['ls','list files'],['cat','print a file: cat <file>'],['write','write <file> <text> (overwrite)'],['append','append <file> <text>'],['rm','delete a file: rm <file>'],['whoami','current user'],['hostname','machine name'],['toast','show an Arbiter toast: toast <text>'],['reboot','restart the machine'],['halt','power off'],['quit','exit to Arbiter']];
 const H={
- help:C(14)+P('VLsh built-in commands (leading / is optional):\n')+C(7)+CMD.map(([n,d])=>P('  '+n.padEnd(10)+d+'\n')).join(''),
+ help:C(14)+P('VLsh commands (all start with /):\n')+C(7)+CMD.map(([n,d])=>P('  '+n.padEnd(10)+d+'\n')).join(''),
  echo:`mov r7,r9\ne1: lb r1,r7,0\nbeq r1,r0,e3\nli r2,32\nbeq r1,r2,e2\nadd r7,r7,1\njmp e1\ne2: add r7,r7,1\ne3: mov r1,r7\ncall puts\nli r1,10\ncall putc\n`,
  clear:`li r1,VRAM\nli r2,3600\nli r3,0x720\ncl1: sw r3,r1,0\nadd r1,r1,4\nsub r2,r2,1\nbne r2,r0,cl1\nli r1,cur\nsw r0,r1,0\nli r1,CUR\nsw r0,r1,0\n`,
  uname:P('VLX32 vlx32 0.1.0 VLX-1 32-bit\n'),
  cpuinfo:P('CPU  VLX-1 (32-bit RISC, 16 registers) x')+Q('ICPU')+P(' @ ')+Q('IKHZ')+P(' kHz\n'),
  free:P('RAM  total ')+Q('IRAM',1024)+P(' KB, kernel loaded at 0x1000\n'),
  df:P('/dev/vd0  ')+Q('IDSK')+P(' KB\n'),
- uptime:P('up ')+Q('TICK',1000)+P(' s\n'),
+ uptime:P('up ')+Q('jif',100)+P(' s\n'),
  cycles:Q('CYC')+P(' cycles\n'),
  whoami:'li r1,UNAME\ncall puts\nli r1,10\ncall putc\n',
  toast:`mov r7,r9\nt1: lb r1,r7,0\nbeq r1,r0,t3\nli r2,32\nbeq r1,r2,t2\nadd r7,r7,1\njmp t1\nt2: add r7,r7,1\nt3: li r1,TOAST\nsw r7,r1,0\n`,
+ ls:`li r10,DIRB
+li r11,128
+l1: lw r4,r10,28
+beq r4,r0,l2
+mov r1,r10
+call puts
+${P('  ')}lw r1,r10,24
+call pdec
+${P(' B\n')}l2: add r10,r10,32
+sub r11,r11,1
+bne r11,r0,l1
+`,
+ cat:`mov r1,r9
+call skw
+call fnd
+beq r3,r0,nofile
+mov r1,r3
+call dlba
+li r2,FBUF
+li r3,1
+call dio
+li r1,FBUF
+call puts
+`,
+ rm:`mov r1,r9
+call skw
+call fnd
+beq r3,r0,nofile
+sw r0,r3,28
+${DIO(64,'DIRB',2)}`,
+ write:'li r12,0\njmp wra\n',
+ append:`li r12,1
+wra: mov r1,r9
+call skw
+mov r7,r1
+lb r2,r7,0
+beq r2,r0,nofile
+mov r1,r7
+call fnd
+mov r8,r3
+bne r3,r0,w6
+li r8,DIRB
+li r4,128
+w1: lw r5,r8,28
+beq r5,r0,w3
+add r8,r8,32
+sub r4,r4,1
+bne r4,r0,w1
+jmp nofile
+w3: mov r2,r7
+mov r4,r8
+li r6,23
+w4: lb r5,r2,0
+beq r5,r0,w5
+li r3,32
+beq r5,r3,w5
+beq r6,r0,w5
+sb r5,r4,0
+add r2,r2,1
+add r4,r4,1
+sub r6,r6,1
+jmp w4
+w5: sb r0,r4,0
+sw r0,r8,24
+li r5,1
+sw r5,r8,28
+w6: li r13,FBUF
+sb r0,r13,0
+beq r12,r0,w7
+lw r5,r8,24
+beq r5,r0,w7
+mov r1,r8
+call dlba
+li r2,FBUF
+li r3,1
+call dio
+w7: lw r5,r8,24
+li r6,3900
+bge r5,r6,nofile
+li r13,FBUF
+w8: lb r5,r13,0
+beq r5,r0,w9
+add r13,r13,1
+jmp w8
+w9: mov r1,r7
+call skw
+w10: lb r5,r1,0
+beq r5,r0,w11
+sb r5,r13,0
+add r1,r1,1
+add r13,r13,1
+jmp w10
+w11: li r5,10
+sb r5,r13,0
+add r13,r13,1
+sb r0,r13,0
+li r5,FBUF
+sub r5,r13,r5
+sw r5,r8,24
+mov r1,r8
+call dlba
+li r2,FBUF
+li r3,2
+call dio
+${DIO(64,'DIRB',2)}`,
  quit:P('Goodbye.\n')+'li r1,SYS\nli r2,3\nsw r2,r1,0\nhang3: jmp hang3\n',
  hostname:P('vlx32\n'),
  reboot:P('Rebooting...\n')+'li r1,SYS\nli r2,1\nsw r2,r1,0\nhang1: jmp hang1\n',
@@ -159,17 +270,38 @@ const H={
 const KSRC=`start: li r1,IRAM
 lw r1,r1,0
 sub sp,r1,16
+li r1,isr
+li r2,IVEC
+sw r1,r2,0
+li r1,10
+li r2,TPER
+sw r1,r2,0
+${DIO(64,'DIRB',1)}ei
 ${C(11)}${P('VirtuLab X32 (VLX32) Kernel 0.1.0 "Genesis"\n')}${C(7)}${P('Copyright (c) 2026 VirtuLab. All rights reserved.\n\n')}${
 P('Software: VLX kernel 0.1.0 (bare metal), VLsh 0.1 (lite bash)\n          ISA VLX-1, 32-bit RISC, 16 registers\n')}${
 P('Hardware: CPU  VLX-1 x')}${Q('ICPU')}${P(' @ ')}${Q('IKHZ')}${P(' kHz\n          RAM  ')}${Q('IRAM',1024)}${P(' KB\n          DISK ')}${Q('IDSK')}${
-P(' KB (vd0)\n          VID  80x45 text, 640x360 @ 30 Hz, GPU: none\n\n')}${C(10)}${P('Type /help for a list of commands.\n\n')}${C(7)}
+P(' KB (vd0)\n          VID  80x45 text, 640x360 @ 30 Hz, GPU: none\n          IRQ  timer 100 Hz, keyboard\n          FS   VLFS-lite, 128 files x 4 KB\n\n')}${C(10)}${P('Type /help for a list of commands.\n\n')}${C(7)}
 main: ${C(10)}li r1,UNAME
 call puts
 ${P('@vlx32')}${C(7)}${P(':')}${C(9)}${P('~')}${C(7)}${P('# ')}
 li r8,0
-rl1: li r2,KBD
-lw r1,r2,0
-beq r1,r0,rl1
+rl1: di
+li r2,kh
+lw r3,r2,0
+li r2,kt
+lw r4,r2,0
+bne r3,r4,rl4
+wfi
+ei
+jmp rl1
+rl4: and r5,r3,63
+li r2,kring
+add r2,r2,r5
+lb r1,r2,0
+add r3,r3,1
+li r2,kh
+sw r3,r2,0
+ei
 li r2,10
 beq r1,r2,rl3
 li r2,8
@@ -194,11 +326,10 @@ li r9,buf
 lb r1,r9,0
 beq r1,r0,main
 li r2,47
-bne r1,r2,dd
+bne r1,r2,unk
 add r9,r9,1
-dd: nop
 ${CMD.map(([n])=>`mov r1,r9\nli r2,s_${n}\ncall wcmp\nbne r3,r0,c_${n}\n`).join('')}
-${C(12)}${P('vlsh: command not found: ')}mov r1,r9
+unk: ${C(12)}${P('vlsh: command not found: ')}mov r1,r9
 call puts
 li r1,10
 call putc
@@ -294,8 +425,88 @@ wcn: li r3,0
 ret
 wcy: li r3,1
 ret
+nofile: ${C(12)}${P('vlsh: file error (missing, full or too big)\n')}jmp main
+isr: sub sp,sp,16
+sw r1,sp,0
+sw r2,sp,4
+sw r3,sp,8
+sw r4,sp,12
+li r1,CAUSE
+lw r1,r1,0
+li r2,1
+and r2,r1,r2
+beq r2,r0,i1
+li r2,jif
+lw r3,r2,0
+add r3,r3,1
+sw r3,r2,0
+i1: li r2,2
+and r2,r1,r2
+beq r2,r0,i2
+li r2,KBD
+lw r3,r2,0
+beq r3,r0,i2
+li r2,kt
+lw r4,r2,0
+and r1,r4,63
+li r2,kring
+add r2,r2,r1
+sb r3,r2,0
+add r4,r4,1
+li r2,kt
+sw r4,r2,0
+i2: lw r1,sp,0
+lw r2,sp,4
+lw r3,sp,8
+lw r4,sp,12
+add sp,sp,16
+iret
+skw: lb r2,r1,0
+beq r2,r0,sk2
+li r3,32
+beq r2,r3,sk1
+add r1,r1,1
+jmp skw
+sk1: add r1,r1,1
+sk2: ret
+dio: li r4,DREG
+sw r1,r4,0
+sw r2,r4,4
+li r5,8
+sw r5,r4,8
+sw r3,r4,12
+ret
+dlba: li r2,DIRB
+sub r1,r1,r2
+shr r1,r1,5
+shl r1,r1,3
+add r1,r1,128
+ret
+fnd: sub sp,sp,8
+sw lr,sp,0
+sw r1,sp,4
+li r10,DIRB
+li r11,128
+fn1: lw r4,r10,28
+beq r4,r0,fn2
+lw r1,sp,4
+mov r2,r10
+call wcmp
+bne r3,r0,fn3
+fn2: add r10,r10,32
+sub r11,r11,1
+bne r11,r0,fn1
+li r10,0
+fn3: mov r3,r10
+lw lr,sp,0
+add sp,sp,8
+ret
 cur: .word 0
 col: .word 7
+jif: .word 0
+kh: .word 0
+kt: .word 0
+kring: .space 64
 buf: .space 128
 ${CMD.map(([n])=>`s_${n}: .asciz "${n}"`).join('\n')}
 ${D.join('\n')}
@@ -305,9 +516,16 @@ ${D.join('\n')}
 const kernel=asm(KSRC,0x1000), sectors=Math.ceil(kernel.length/512);
 new Uint32Array(disk.buffer)[0]=sectors;
 disk.set(kernel,512);
+if(sectors>=63)throw Error('kernel too big');
+function fsPut(i,name,txt){const e=64*512+i*32,dv=new DataView(disk.buffer);
+ for(let k=0;k<name.length;k++)disk[e+k]=name.charCodeAt(k);
+ dv.setUint32(e+24,txt.length,true);dv.setUint32(e+28,1,true);
+ for(let k=0;k<txt.length;k++)disk[(128+i*8)*512+k]=txt.charCodeAt(k)}
+fsPut(0,'README.txt','Welcome to VLFS-lite: 128 files, 4 KB each.\nTry /ls /cat /write /append /rm\n');
+fsPut(1,'motd','VirtuLab X32 - interrupts and filesystem online.\n');
 {const b=asm(ROM,0xF1000000);ROMW=new Uint32Array(1024);ROMW.set(new Uint32Array(b.buffer,0,b.length>>2))}
 
-function boot(){M8.fill(0);vram.fill(0x0720);cpu.r.fill(0);cpu.pc=0xF1000000;cpu.cyc=0;cpu.halted=false;cpu.req=0;kb.length=0;cur=0}
+function boot(){M8.fill(0);vram.fill(0x0720);cpu.r.fill(0);cpu.pc=0xF1000000;cpu.cyc=0;cpu.halted=false;cpu.req=0;cpu.ie=0;cpu.tp=0;cpu.tn=Infinity;cpu.tper=0;cpu.iv=0;kb.length=0;cur=0}
 
 // ===== Text display: 80x45 cells of 8x8 on a 640x360 canvas =====
 const PAL=[0,0xAA,0xAA00,0xAAAA,0xAA0000,0xAA00AA,0xAA5500,0xAAAAAA,0x555555,0x5555FF,0x55FF55,0x55FFFF,0xFF5555,0xFF55FF,0xFFFF55,0xFFFFFF]
@@ -357,7 +575,7 @@ cv.ondblclick=()=>cv.requestFullscreen&&cv.requestFullscreen();
 boot();let fr=0;
 setInterval(()=>{
  if(!cpu.halted){
-  for(let n=CPS;n--&&!cpu.req&&!cpu.halted;)step();
+  for(cpu.end=cpu.cyc+CPS;cpu.cyc<cpu.end&&!cpu.req&&!cpu.halted;)step();
   const q=cpu.req;cpu.req=0;if(q==1)boot();if(q==2)cpu.halted=true;if(q==3){cpu.halted=true;for(const f of[()=>AB.quit(),()=>quitGame(),()=>arbiterQuit()])try{f();break}catch(e){}}}
  draw(fr++)},1000/30);
 </script>
