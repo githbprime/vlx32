@@ -19,6 +19,9 @@ const RAMSZ=16<<20, DISK=64<<20, CPS=200000, CPMS=CPS*30/1000;
 const ram=new ArrayBuffer(RAMSZ), M8=new Uint8Array(ram), M32=new Uint32Array(ram);
 const disk=new Uint8Array(DISK), vram=new Uint32Array(3600), DR=new Int32Array(4), kb=[];
 const cpu={r:new Int32Array(16),pc:0,cyc:0,halted:false,req:0};
+const AB=typeof Arbiter!=='undefined'?Arbiter:null;
+const UNAME=String(AB&&AB.username&&AB.username!='N/A'?AB.username:'guest').replace(/[^\x21-\x7e]/g,'_').slice(0,24);
+function toast(p){let t='';for(p>>>=0;p<RAMSZ&&M8[p]&&t.length<140;p++)t+=String.fromCharCode(M8[p]);try{AB&&AB.toast&&AB.toast(t)}catch(e){}}
 let cur=0, ROMW=new Uint32Array(1024);
 
 const rd=a=>{a>>>=0;if(a<RAMSZ)return M32[a>>2];
@@ -26,12 +29,13 @@ const rd=a=>{a>>>=0;if(a<RAMSZ)return M32[a>>2];
   case 0xF000:return vram[(a&0xFFFF)>>2];
   case 0xF001:switch(a&255){case 0:return kb.shift()||0;case 4:return(cpu.cyc/CPMS)|0;case 12:return cpu.cyc|0;case 16:return cur}return 0;
   case 0xF003:return[RAMSZ,DISK>>10,CPMS,1][(a&15)>>2]|0;
+  case 0xF004:{let w=0;for(let k=0;k<4;k++)w|=(UNAME.charCodeAt((a&0xFF)+k)||0)<<(8*k);return w}
   case 0xF100:return ROMW[(a&0xFFF)>>2]|0}
  return 0};
 const wr=(a,v)=>{a>>>=0;if(a<RAMSZ){M32[a>>2]=v;return}
  const h=a>>>16,o=a&255;
  if(h==0xF000)vram[(a&0xFFFF)>>2]=v;
- else if(h==0xF001){if(o==8)cpu.req=v;else if(o==16)cur=v}
+ else if(h==0xF001){if(o==8)cpu.req=v;else if(o==16)cur=v;else if(o==20)toast(v)}
  else if(h==0xF002){DR[o>>2]=v;if(o==12)dma()}};
 const rb=a=>{a>>>=0;return a<RAMSZ?M8[a]:(rd(a&~3)>>>((a&3)*8))&255};
 const wb=(a,v)=>{a>>>=0;if(a<RAMSZ)M8[a]=v};
@@ -69,7 +73,7 @@ function step(){
 
 // ===== Assembler (builds the boot ROM and the kernel image) =====
 const K={VRAM:0xF0000000,KBD:0xF0010000,TICK:0xF0010004,SYS:0xF0010008,CYC:0xF001000C,CUR:0xF0010010,
- DREG:0xF0020000,IRAM:0xF0030000,IDSK:0xF0030004,IKHZ:0xF0030008,ICPU:0xF003000C};
+ DREG:0xF0020000,IRAM:0xF0030000,IDSK:0xF0030004,IKHZ:0xF0030008,ICPU:0xF003000C,UNAME:0xF0040000,TOAST:0xF0010014};
 const F=['add','sub','and','or','xor','shl','shr','mul','div','mod'];
 function asm(src,base){
  const sym={...K},st=[];let ad=base;
@@ -134,7 +138,7 @@ const C=n=>`li r2,col\nli r3,${n}\nsw r3,r2,0\n`;
 const Q=(k,d=1)=>`li r1,${k}\nlw r1,r1,0\nli r2,${d}\ndiv r1,r1,r2\ncall pdec\n`;
 const CMD=[['help','list commands'],['echo','print arguments'],['clear','clear the screen'],['uname','system information'],
  ['cpuinfo','CPU details'],['free','RAM size'],['df','storage size'],['uptime','time since boot'],
- ['cycles','CPU cycles executed'],['whoami','current user'],['hostname','machine name'],['reboot','restart the machine'],['halt','power off']];
+ ['cycles','CPU cycles executed'],['whoami','current user'],['hostname','machine name'],['toast','show an Arbiter toast: toast <text>'],['reboot','restart the machine'],['halt','power off'],['quit','exit to Arbiter']];
 const H={
  help:C(14)+P('VLsh built-in commands (leading / is optional):\n')+C(7)+CMD.map(([n,d])=>P('  '+n.padEnd(10)+d+'\n')).join(''),
  echo:`mov r7,r9\ne1: lb r1,r7,0\nbeq r1,r0,e3\nli r2,32\nbeq r1,r2,e2\nadd r7,r7,1\njmp e1\ne2: add r7,r7,1\ne3: mov r1,r7\ncall puts\nli r1,10\ncall putc\n`,
@@ -145,7 +149,9 @@ const H={
  df:P('/dev/vd0  ')+Q('IDSK')+P(' KB\n'),
  uptime:P('up ')+Q('TICK',1000)+P(' s\n'),
  cycles:Q('CYC')+P(' cycles\n'),
- whoami:P('root\n'),
+ whoami:'li r1,UNAME\ncall puts\nli r1,10\ncall putc\n',
+ toast:`mov r7,r9\nt1: lb r1,r7,0\nbeq r1,r0,t3\nli r2,32\nbeq r1,r2,t2\nadd r7,r7,1\njmp t1\nt2: add r7,r7,1\nt3: li r1,TOAST\nsw r7,r1,0\n`,
+ quit:P('Goodbye.\n')+'li r1,SYS\nli r2,3\nsw r2,r1,0\nhang3: jmp hang3\n',
  hostname:P('vlx32\n'),
  reboot:P('Rebooting...\n')+'li r1,SYS\nli r2,1\nsw r2,r1,0\nhang1: jmp hang1\n',
  halt:P('System halted. Press any key to power on.\n')+'li r1,SYS\nli r2,2\nsw r2,r1,0\nhang2: jmp hang2\n'};
@@ -157,7 +163,9 @@ ${C(11)}${P('VirtuLab X32 (VLX32) Kernel 0.1.0 "Genesis"\n')}${C(7)}${P('Copyrig
 P('Software: VLX kernel 0.1.0 (bare metal), VLsh 0.1 (lite bash)\n          ISA VLX-1, 32-bit RISC, 16 registers\n')}${
 P('Hardware: CPU  VLX-1 x')}${Q('ICPU')}${P(' @ ')}${Q('IKHZ')}${P(' kHz\n          RAM  ')}${Q('IRAM',1024)}${P(' KB\n          DISK ')}${Q('IDSK')}${
 P(' KB (vd0)\n          VID  80x45 text, 640x360 @ 30 Hz, GPU: none\n\n')}${C(10)}${P('Type /help for a list of commands.\n\n')}${C(7)}
-main: ${C(10)}${P('root@vlx32')}${C(7)}${P(':')}${C(9)}${P('~')}${C(7)}${P('# ')}
+main: ${C(10)}li r1,UNAME
+call puts
+${P('@vlx32')}${C(7)}${P(':')}${C(9)}${P('~')}${C(7)}${P('# ')}
 li r8,0
 rl1: li r2,KBD
 lw r1,r2,0
@@ -304,18 +312,40 @@ function boot(){M8.fill(0);vram.fill(0x0720);cpu.r.fill(0);cpu.pc=0xF1000000;cpu
 // ===== Text display: 80x45 cells of 8x8 on a 640x360 canvas =====
 const PAL=[0,0xAA,0xAA00,0xAAAA,0xAA0000,0xAA00AA,0xAA5500,0xAAAAAA,0x555555,0x5555FF,0x55FF55,0x55FFFF,0xFF5555,0xFF55FF,0xFFFF55,0xFFFFFF]
  .map(c=>(0xFF000000|((c&255)<<16)|(c&0xFF00)|(c>>16))>>>0);
+// 8x8 font ROM: ASCII 32-126, 8 row bytes per glyph, bit 0 = leftmost pixel (public-domain font8x8 glyph set)
 const FONT=new Uint8Array(2048);
-{const t=document.createElement('canvas');t.width=t.height=8;
- const g=t.getContext('2d',{willReadFrequently:true});g.font='9px monospace';g.fillStyle='#fff';
- for(let c=32;c<127;c++){g.clearRect(0,0,8,8);g.fillText(String.fromCharCode(c),1,6);
-  const p=g.getImageData(0,0,8,8).data;
-  for(let y=0;y<8;y++)for(let x=0;x<8;x++)if(p[(y*8+x)*4+3]>110)FONT[c*8+y]|=128>>x}}
+`
+0000000000000000 183C3C1818001800 3636000000000000 36367F367F363600
+0C3E031E301F0C00 006333180C666300 1C361C6E3B336E00 0606030000000000
+180C0606060C1800 060C1818180C0600 00663CFF3C660000 000C0C3F0C0C0000
+00000000000C0C06 0000003F00000000 00000000000C0C00 6030180C06030100
+3E63737B6F673E00 0C0E0C0C0C0C3F00 1E33301C06333F00 1E33301C30331E00
+383C36337F307800 3F031F3030331E00 1C06031F33331E00 3F3330180C0C0C00
+1E33331E33331E00 1E33333E30180E00 000C0C00000C0C00 000C0C00000C0C06
+180C0603060C1800 00003F00003F0000 060C1830180C0600 1E3330180C000C00
+3E637B7B7B031E00 0C1E33333F333300 3F66663E66663F00 3C66030303663C00
+1F36666666361F00 7F46161E16467F00 7F46161E16060F00 3C66030373667C00
+3333333F33333300 1E0C0C0C0C0C1E00 7830303033331E00 6766361E36666700
+0F06060646667F00 63777F7F6B636300 63676F7B73636300 1C36636363361C00
+3F66663E06060F00 1E3333333B1E3800 3F66663E36666700 1E33070E38331E00
+3F2D0C0C0C0C1E00 3333333333333F00 33333333331E0C00 6363636B7F776300
+6363361C1C366300 3333331E0C0C1E00 7F6331184C667F00 1E06060606061E00
+03060C1830604000 1E18181818181E00 081C366300000000 00000000000000FF
+0C0C180000000000 00001E303E336E00 0706063E66663B00 00001E3303331E00
+3830303E33336E00 00001E333F031E00 1C36060F06060F00 00006E33333E301F
+0706366E66666700 0C000E0C0C0C1E00 300030303033331E 070666361E366700
+0E0C0C0C0C0C1E00 0000337F7F6B6300 00001F3333333300 00001E3333331E00
+00003B66663E060F 00006E33333E3078 00003B6E66060F00 00003E031E301F00
+080C3E0C0C2C1800 0000333333336E00 00003333331E0C00 0000636B7F7F3600
+000063361C366300 00003333333E301F 00003F190C263F00 380C0C070C0C3800
+1818180018181800 070C0C380C0C0700 6E3B000000000000
+`.replace(/\s/g,'').match(/../g).forEach((h,i)=>FONT[256+i]=parseInt(h,16));
 const cv=document.getElementById('c'),cx=cv.getContext('2d'),img=cx.createImageData(640,360),px=new Uint32Array(img.data.buffer);
 function draw(f){const bl=(f>>4)&1;
  for(let i=0;i<3600;i++){
   const v=vram[i],ch=v&255,fg=PAL[(v>>8)&15],bg=PAL[(v>>12)&15],x0=(i%80)*8,y0=((i/80)|0)*8;
   for(let y=0;y<8;y++){let b=FONT[ch*8+y];if(bl&&i==cur&&y>5)b=255;const o=(y0+y)*640+x0;
-   for(let x=0;x<8;x++)px[o+x]=b&(128>>x)?fg:bg}}
+   for(let x=0;x<8;x++)px[o+x]=(b>>x&1)?fg:bg}}
  cx.putImageData(img,0,0)}
 
 // ===== Keyboard and 30 FPS main loop =====
@@ -328,7 +358,7 @@ boot();let fr=0;
 setInterval(()=>{
  if(!cpu.halted){
   for(let n=CPS;n--&&!cpu.req&&!cpu.halted;)step();
-  const q=cpu.req;cpu.req=0;if(q==1)boot();if(q==2)cpu.halted=true}
+  const q=cpu.req;cpu.req=0;if(q==1)boot();if(q==2)cpu.halted=true;if(q==3){cpu.halted=true;for(const f of[()=>AB.quit(),()=>quitGame(),()=>arbiterQuit()])try{f();break}catch(e){}}}
  draw(fr++)},1000/30);
 </script>
 </body>
