@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VirtuLab X32</title>
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden}
+canvas{display:block;width:100vw;height:100vh;object-fit:contain;image-rendering:pixelated}
+</style>
+</head>
+<body>
+<canvas id="c" width="640" height="360"></canvas>
+<script>
+// ===== VirtuLab X32 (VLX32) - VLX-1 32-bit RISC machine =====
+// Instruction word: [op:8][rd:4][ra:4][imm:16]. r0 = 0, r14 = lr, r15 = sp.
+// Memory map: RAM 0..16MB | F0000000 text VRAM | F0010000 sys regs | F0020000 disk | F0030000 info | F1000000 boot ROM
+const RAMSZ=16<<20, DISK=64<<20, CPS=200000, CPMS=CPS*30/1000;
+const ram=new ArrayBuffer(RAMSZ), M8=new Uint8Array(ram), M32=new Uint32Array(ram);
+const disk=new Uint8Array(DISK), vram=new Uint32Array(3600), DR=new Int32Array(4), kb=[];
+const cpu={r:new Int32Array(16),pc:0,cyc:0,halted:false,req:0};
+let cur=0, ROMW=new Uint32Array(1024);
+
+const rd=a=>{a>>>=0;if(a<RAMSZ)return M32[a>>2];
+ switch(a>>>16){
+  case 0xF000:return vram[(a&0xFFFF)>>2];
+  case 0xF001:switch(a&255){case 0:return kb.shift()||0;case 4:return(cpu.cyc/CPMS)|0;case 12:return cpu.cyc|0;case 16:return cur}return 0;
+  case 0xF003:return[RAMSZ,DISK>>10,CPMS,1][(a&15)>>2]|0;
+  case 0xF100:return ROMW[(a&0xFFF)>>2]|0}
+ return 0};
+const wr=(a,v)=>{a>>>=0;if(a<RAMSZ){M32[a>>2]=v;return}
+ const h=a>>>16,o=a&255;
+ if(h==0xF000)vram[(a&0xFFFF)>>2]=v;
+ else if(h==0xF001){if(o==8)cpu.req=v;else if(o==16)cur=v}
+ else if(h==0xF002){DR[o>>2]=v;if(o==12)dma()}};
+const rb=a=>{a>>>=0;return a<RAMSZ?M8[a]:(rd(a&~3)>>>((a&3)*8))&255};
+const wb=(a,v)=>{a>>>=0;if(a<RAMSZ)M8[a]=v};
+function dma(){const[l,a,n,c]=DR;if(a<0||l<0||a+n*512>RAMSZ||(l+n)*512>DISK)return;
+ if(c==1)M8.set(disk.subarray(l*512,(l+n)*512),a);else if(c==2)disk.set(M8.subarray(a,a+n*512),l*512)}
+function fault(pc,i){cpu.halted=true;
+ [...' CPU FAULT: illegal instruction 0x'+(i>>>0).toString(16)+' at pc=0x'+pc.toString(16)+' '].forEach((c,k)=>vram[3520+k]=0x4F00|c.charCodeAt(0))}
+
+function step(){
+ const r=cpu.r,pc=cpu.pc,i=rd(pc),op=i>>>24,d=(i>>>20)&15,a=(i>>>16)&15,im=(i<<16)>>16,hi=op>>4,f=op&15;
+ let n=(pc+4)>>>0;
+ if((hi==1||hi==2)&&f<10){
+  const x=r[a],y=hi==1?r[im&15]:im;let z;
+  switch(f){case 0:z=x+y;break;case 1:z=x-y;break;case 2:z=x&y;break;case 3:z=x|y;break;case 4:z=x^y;break;
+   case 5:z=x<<y;break;case 6:z=x>>>y;break;case 7:z=Math.imul(x,y);break;
+   case 8:z=y?Math.floor((x>>>0)/(y>>>0)):0;break;default:z=y?(x>>>0)%(y>>>0):0}
+  r[d]=z;
+ }else switch(op){
+  case 0:break;
+  case 1:r[d]=im<<16;break;
+  case 0x30:r[d]=rd(r[a]+im);break;
+  case 0x31:wr(r[a]+im,r[d]);break;
+  case 0x32:r[d]=rb(r[a]+im);break;
+  case 0x33:wb(r[a]+im,r[d]);break;
+  case 0x40:if(r[d]==r[a])n+=im*4;break;
+  case 0x41:if(r[d]!=r[a])n+=im*4;break;
+  case 0x42:if(r[d]<r[a])n+=im*4;break;
+  case 0x43:if(r[d]>=r[a])n+=im*4;break;
+  case 0x44:r[14]=n;n+=im*4;break;
+  case 0x45:n+=im*4;break;
+  case 0x46:n=r[a];break;
+  case 0xFF:cpu.halted=true;break;
+  default:fault(pc,i);return}
+ r[0]=0;cpu.pc=n>>>0;cpu.cyc++}
+
+// ===== Assembler (builds the boot ROM and the kernel image) =====
+const K={VRAM:0xF0000000,KBD:0xF0010000,TICK:0xF0010004,SYS:0xF0010008,CYC:0xF001000C,CUR:0xF0010010,
+ DREG:0xF0020000,IRAM:0xF0030000,IDSK:0xF0030004,IKHZ:0xF0030008,ICPU:0xF003000C};
+const F=['add','sub','and','or','xor','shl','shr','mul','div','mod'];
+function asm(src,base){
+ const sym={...K},st=[];let ad=base;
+ for(let l of src.split('\n')){l=l.trim();if(!l)continue;let m;
+  while(m=/^(\w+):\s*/.exec(l)){sym[m[1]]=ad;l=l.slice(m[0].length)}
+  if(!l)continue;
+  const sp=l.indexOf(' ')<0?l.length:l.indexOf(' '),o=l.slice(0,sp),a=l.slice(sp+1).trim();
+  st.push([o,a,ad]);
+  ad+=o=='li'?8:o=='.asciz'?(JSON.parse(a).length+4)&~3:o=='.space'?+a:4}
+ const out=new Uint8Array(ad-base),dv=new DataView(out.buffer);
+ const W=(op,d,x,im)=>((op<<24)|(d<<20)|(x<<16)|(im&65535))>>>0;
+ const Rg=t=>t=='sp'?15:t=='lr'?14:/^r\d+$/.test(t)?+t.slice(1):-1;
+ const Vl=t=>{const v=t in sym?sym[t]:Number(t);if(isNaN(v))throw Error('asm: bad operand '+t);return v};
+ for(const[o,a,p]of st){
+  const at=p-base;
+  if(o=='.asciz'){const s=JSON.parse(a);for(let i=0;i<s.length;i++)out[at+i]=s.charCodeAt(i);continue}
+  if(o=='.space')continue;
+  const q=a.split(',').map(s=>s.trim());
+  if(o=='.word'){dv.setUint32(at,Vl(q[0])>>>0,true);continue}
+  if(o=='li'){const v=Vl(q[1]),lo=(v<<16)>>16,d=Rg(q[0]);
+   dv.setUint32(at,W(1,d,0,(v-lo)>>>16),true);dv.setUint32(at+4,W(0x20,d,d,lo),true);continue}
+  const f=F.indexOf(o),b=['beq','bne','blt','bge'].indexOf(o),m=['lw','sw','lb','sb'].indexOf(o);let w;
+  if(o=='mov')w=W(0x20,Rg(q[0]),Rg(q[1]),0);
+  else if(f>=0)w=Rg(q[2])>=0?W(0x10+f,Rg(q[0]),Rg(q[1]),Rg(q[2])):W(0x20+f,Rg(q[0]),Rg(q[1]),Vl(q[2]));
+  else if(m>=0)w=W(0x30+m,Rg(q[0]),Rg(q[1]),Vl(q[2]));
+  else if(b>=0)w=W(0x40+b,Rg(q[0]),Rg(q[1]),(Vl(q[2])-p-4)/4);
+  else if(o=='call'||o=='jal')w=W(0x44,0,0,(Vl(q[0])-p-4)/4);
+  else if(o=='jmp')w=W(0x45,0,0,(Vl(q[0])-p-4)/4);
+  else if(o=='jr')w=W(0x46,0,Rg(q[0]),0);
+  else if(o=='ret')w=W(0x46,0,14,0);
+  else if(o=='hlt')w=W(0xFF,0,0,0);
+  else if(o=='nop')w=0;
+  else throw Error('asm: unknown op '+o);
+  dv.setUint32(at,w,true)}
+ return out}
+
+// ===== Boot ROM: reads the header at LBA 0, then DMAs the kernel from LBA 1 to 0x1000 and jumps there =====
+const ROM=`li r1,DREG
+li r2,0
+sw r2,r1,0
+li r2,0x800
+sw r2,r1,4
+li r2,1
+sw r2,r1,8
+sw r2,r1,12
+li r3,0x800
+lw r3,r3,0
+li r2,1
+sw r2,r1,0
+li r2,0x1000
+sw r2,r1,4
+sw r3,r1,8
+li r2,1
+sw r2,r1,12
+li r1,0x1000
+jr r1`;
+
+// ===== Kernel source (VLX-1 assembly, generated) =====
+const D=[],s=t=>(D.push(`s${D.length}: .asciz ${JSON.stringify(t)}`),'s'+(D.length-1));
+const P=t=>`li r1,${s(t)}\ncall puts\n`;
+const C=n=>`li r2,col\nli r3,${n}\nsw r3,r2,0\n`;
+const Q=(k,d=1)=>`li r1,${k}\nlw r1,r1,0\nli r2,${d}\ndiv r1,r1,r2\ncall pdec\n`;
+const CMD=[['help','list commands'],['echo','print arguments'],['clear','clear the screen'],['uname','system information'],
+ ['cpuinfo','CPU details'],['free','RAM size'],['df','storage size'],['uptime','time since boot'],
+ ['cycles','CPU cycles executed'],['whoami','current user'],['hostname','machine name'],['reboot','restart the machine'],['halt','power off']];
+const H={
+ help:C(14)+P('VLsh built-in commands (leading / is optional):\n')+C(7)+CMD.map(([n,d])=>P('  '+n.padEnd(10)+d+'\n')).join(''),
+ echo:`mov r7,r9\ne1: lb r1,r7,0\nbeq r1,r0,e3\nli r2,32\nbeq r1,r2,e2\nadd r7,r7,1\njmp e1\ne2: add r7,r7,1\ne3: mov r1,r7\ncall puts\nli r1,10\ncall putc\n`,
+ clear:`li r1,VRAM\nli r2,3600\nli r3,0x720\ncl1: sw r3,r1,0\nadd r1,r1,4\nsub r2,r2,1\nbne r2,r0,cl1\nli r1,cur\nsw r0,r1,0\nli r1,CUR\nsw r0,r1,0\n`,
+ uname:P('VLX32 vlx32 0.1.0 VLX-1 32-bit\n'),
+ cpuinfo:P('CPU  VLX-1 (32-bit RISC, 16 registers) x')+Q('ICPU')+P(' @ ')+Q('IKHZ')+P(' kHz\n'),
+ free:P('RAM  total ')+Q('IRAM',1024)+P(' KB, kernel loaded at 0x1000\n'),
+ df:P('/dev/vd0  ')+Q('IDSK')+P(' KB\n'),
+ uptime:P('up ')+Q('TICK',1000)+P(' s\n'),
+ cycles:Q('CYC')+P(' cycles\n'),
+ whoami:P('root\n'),
+ hostname:P('vlx32\n'),
+ reboot:P('Rebooting...\n')+'li r1,SYS\nli r2,1\nsw r2,r1,0\nhang1: jmp hang1\n',
+ halt:P('System halted. Press any key to power on.\n')+'li r1,SYS\nli r2,2\nsw r2,r1,0\nhang2: jmp hang2\n'};
+
+const KSRC=`start: li r1,IRAM
+lw r1,r1,0
+sub sp,r1,16
+${C(11)}${P('VirtuLab X32 (VLX32) Kernel 0.1.0 "Genesis"\n')}${C(7)}${P('Copyright (c) 2026 VirtuLab. All rights reserved.\n\n')}${
+P('Software: VLX kernel 0.1.0 (bare metal), VLsh 0.1 (lite bash)\n          ISA VLX-1, 32-bit RISC, 16 registers\n')}${
+P('Hardware: CPU  VLX-1 x')}${Q('ICPU')}${P(' @ ')}${Q('IKHZ')}${P(' kHz\n          RAM  ')}${Q('IRAM',1024)}${P(' KB\n          DISK ')}${Q('IDSK')}${
+P(' KB (vd0)\n          VID  80x45 text, 640x360 @ 30 Hz, GPU: none\n\n')}${C(10)}${P('Type /help for a list of commands.\n\n')}${C(7)}
+main: ${C(10)}${P('root@vlx32')}${C(7)}${P(':')}${C(9)}${P('~')}${C(7)}${P('# ')}
+li r8,0
+rl1: li r2,KBD
+lw r1,r2,0
+beq r1,r0,rl1
+li r2,10
+beq r1,r2,rl3
+li r2,8
+beq r1,r2,rl2
+li r2,120
+bge r8,r2,rl1
+li r2,buf
+add r2,r2,r8
+sb r1,r2,0
+add r8,r8,1
+call putc
+jmp rl1
+rl2: beq r8,r0,rl1
+sub r8,r8,1
+call putc
+jmp rl1
+rl3: call putc
+li r2,buf
+add r2,r2,r8
+sb r0,r2,0
+li r9,buf
+lb r1,r9,0
+beq r1,r0,main
+li r2,47
+bne r1,r2,dd
+add r9,r9,1
+dd: nop
+${CMD.map(([n])=>`mov r1,r9\nli r2,s_${n}\ncall wcmp\nbne r3,r0,c_${n}\n`).join('')}
+${C(12)}${P('vlsh: command not found: ')}mov r1,r9
+call puts
+li r1,10
+call putc
+jmp main
+${Object.entries(H).map(([n,b])=>`c_${n}: nop\n${b}jmp main\n`).join('')}
+putc: li r2,cur
+lw r3,r2,0
+li r4,10
+beq r1,r4,pnl
+li r4,8
+beq r1,r4,pbs
+li r4,col
+lw r4,r4,0
+shl r4,r4,8
+or r4,r4,r1
+shl r5,r3,2
+li r6,VRAM
+add r5,r5,r6
+sw r4,r5,0
+add r3,r3,1
+jmp pck
+pbs: beq r3,r0,psv
+sub r3,r3,1
+shl r5,r3,2
+li r6,VRAM
+add r5,r5,r6
+li r4,0x720
+sw r4,r5,0
+jmp pck
+pnl: li r4,80
+div r5,r3,r4
+add r5,r5,1
+mul r3,r5,r4
+pck: li r4,3600
+blt r3,r4,psv
+li r5,VRAM
+li r6,3520
+sc1: lw r4,r5,320
+sw r4,r5,0
+add r5,r5,4
+sub r6,r6,1
+bne r6,r0,sc1
+li r6,80
+li r4,0x720
+sc2: sw r4,r5,0
+add r5,r5,4
+sub r6,r6,1
+bne r6,r0,sc2
+li r3,3520
+psv: sw r3,r2,0
+li r4,CUR
+sw r3,r4,0
+ret
+puts: sub sp,sp,8
+sw lr,sp,0
+sw r7,sp,4
+mov r7,r1
+ps1: lb r1,r7,0
+beq r1,r0,ps2
+call putc
+add r7,r7,1
+jmp ps1
+ps2: lw lr,sp,0
+lw r7,sp,4
+add sp,sp,8
+ret
+pdec: sub sp,sp,8
+sw lr,sp,0
+sw r1,sp,4
+li r2,10
+blt r1,r2,pd1
+div r1,r1,r2
+call pdec
+pd1: lw r1,sp,4
+li r2,10
+mod r1,r1,r2
+add r1,r1,48
+call putc
+lw lr,sp,0
+add sp,sp,8
+ret
+wcmp: lb r4,r1,0
+lb r5,r2,0
+beq r5,r0,wce
+bne r4,r5,wcn
+add r1,r1,1
+add r2,r2,1
+jmp wcmp
+wce: beq r4,r0,wcy
+li r6,32
+beq r4,r6,wcy
+wcn: li r3,0
+ret
+wcy: li r3,1
+ret
+cur: .word 0
+col: .word 7
+buf: .space 128
+${CMD.map(([n])=>`s_${n}: .asciz "${n}"`).join('\n')}
+${D.join('\n')}
+`;
+
+// ===== Factory install: kernel written to storage (LBA 0 = header, LBA 1.. = kernel) =====
+const kernel=asm(KSRC,0x1000), sectors=Math.ceil(kernel.length/512);
+new Uint32Array(disk.buffer)[0]=sectors;
+disk.set(kernel,512);
+{const b=asm(ROM,0xF1000000);ROMW=new Uint32Array(1024);ROMW.set(new Uint32Array(b.buffer,0,b.length>>2))}
+
+function boot(){M8.fill(0);vram.fill(0x0720);cpu.r.fill(0);cpu.pc=0xF1000000;cpu.cyc=0;cpu.halted=false;cpu.req=0;kb.length=0;cur=0}
+
+// ===== Text display: 80x45 cells of 8x8 on a 640x360 canvas =====
+const PAL=[0,0xAA,0xAA00,0xAAAA,0xAA0000,0xAA00AA,0xAA5500,0xAAAAAA,0x555555,0x5555FF,0x55FF55,0x55FFFF,0xFF5555,0xFF55FF,0xFFFF55,0xFFFFFF]
+ .map(c=>(0xFF000000|((c&255)<<16)|(c&0xFF00)|(c>>16))>>>0);
+const FONT=new Uint8Array(2048);
+{const t=document.createElement('canvas');t.width=t.height=8;
+ const g=t.getContext('2d',{willReadFrequently:true});g.font='9px monospace';g.fillStyle='#fff';
+ for(let c=32;c<127;c++){g.clearRect(0,0,8,8);g.fillText(String.fromCharCode(c),1,6);
+  const p=g.getImageData(0,0,8,8).data;
+  for(let y=0;y<8;y++)for(let x=0;x<8;x++)if(p[(y*8+x)*4+3]>110)FONT[c*8+y]|=128>>x}}
+const cv=document.getElementById('c'),cx=cv.getContext('2d'),img=cx.createImageData(640,360),px=new Uint32Array(img.data.buffer);
+function draw(f){const bl=(f>>4)&1;
+ for(let i=0;i<3600;i++){
+  const v=vram[i],ch=v&255,fg=PAL[(v>>8)&15],bg=PAL[(v>>12)&15],x0=(i%80)*8,y0=((i/80)|0)*8;
+  for(let y=0;y<8;y++){let b=FONT[ch*8+y];if(bl&&i==cur&&y>5)b=255;const o=(y0+y)*640+x0;
+   for(let x=0;x<8;x++)px[o+x]=b&(128>>x)?fg:bg}}
+ cx.putImageData(img,0,0)}
+
+// ===== Keyboard and 30 FPS main loop =====
+addEventListener('keydown',e=>{
+ if(e.ctrlKey||e.metaKey||e.altKey)return;
+ const k=e.key=='Enter'?10:e.key=='Backspace'?8:e.key.length==1?e.key.charCodeAt(0):0;
+ if(k&&k<127){e.preventDefault();if(cpu.halted)boot();else kb.push(k)}});
+cv.ondblclick=()=>cv.requestFullscreen&&cv.requestFullscreen();
+boot();let fr=0;
+setInterval(()=>{
+ if(!cpu.halted){
+  for(let n=CPS;n--&&!cpu.req&&!cpu.halted;)step();
+  const q=cpu.req;cpu.req=0;if(q==1)boot();if(q==2)cpu.halted=true}
+ draw(fr++)},1000/30);
+</script>
+</body>
+</html>
