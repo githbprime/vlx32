@@ -7,10 +7,12 @@
 <style>
 html,body{margin:0;height:100%;background:#000;overflow:hidden}
 canvas{display:block;width:100vw;height:100vh;object-fit:contain;image-rendering:pixelated}
+#msg{position:fixed;right:8px;bottom:8px;color:#fff;font:12px monospace;background:#000a;padding:4px 8px;opacity:0;transition:opacity .4s;pointer-events:none}
 </style>
 </head>
 <body>
 <canvas id="c" width="640" height="360"></canvas>
+<div id="msg"></div>
 <script>
 // ===== VirtuLab X32 (VLX32) - VLX-1 32-bit RISC machine =====
 // Instruction word: [op:8][rd:4][ra:4][imm:16]. r0 = 0, r14 = lr, r15 = sp.
@@ -27,7 +29,7 @@ let cur=0, ROMW=new Uint32Array(1024);
 const rd=a=>{a>>>=0;if(a<RAMSZ)return M32[a>>2];
  switch(a>>>16){
   case 0xF000:return vram[(a&0xFFFF)>>2];
-  case 0xF001:switch(a&255){case 0:return kb.shift()||0;case 4:return(cpu.cyc/CPMS)|0;case 12:return cpu.cyc|0;case 16:return cur;case 32:{const v=(cpu.tp?1:0)|(kb.length?2:0);cpu.tp=0;return v}}return 0;
+  case 0xF001:switch(a&255){case 0:return kb.shift()||0;case 4:return(cpu.cyc/CPMS)|0;case 12:return cpu.cyc|0;case 16:return cur;case 32:{const v=(cpu.tp?1:0)|(kb.length?2:0);cpu.tp=0;return v}case 36:return cpu.epc|0}return 0;
   case 0xF003:return[RAMSZ,DISK>>10,CPMS,1][(a&15)>>2]|0;
   case 0xF004:{let w=0;for(let k=0;k<4;k++)w|=(UNAME.charCodeAt((a&0xFF)+k)||0)<<(8*k);return w}
   case 0xF100:return ROMW[(a&0xFFF)>>2]|0}
@@ -35,7 +37,7 @@ const rd=a=>{a>>>=0;if(a<RAMSZ)return M32[a>>2];
 const wr=(a,v)=>{a>>>=0;if(a<RAMSZ){M32[a>>2]=v;return}
  const h=a>>>16,o=a&255;
  if(h==0xF000)vram[(a&0xFFFF)>>2]=v;
- else if(h==0xF001){if(o==8)cpu.req=v;else if(o==16)cur=v;else if(o==20)toast(v);else if(o==24)cpu.iv=v>>>0;else if(o==28){cpu.tper=v;cpu.tn=v?cpu.cyc+v*CPMS:Infinity}}
+ else if(h==0xF001){if(o==8)cpu.req=v;else if(o==16)cur=v;else if(o==20)toast(v);else if(o==24)cpu.iv=v>>>0;else if(o==28){cpu.tper=v;cpu.tn=v?cpu.cyc+v*CPMS:Infinity}else if(o==36)cpu.epc=v>>>0}
  else if(h==0xF002){DR[o>>2]=v;if(o==12)dma()}};
 const rb=a=>{a>>>=0;return a<RAMSZ?M8[a]:(rd(a&~3)>>>((a&3)*8))&255};
 const wb=(a,v)=>{a>>>=0;if(a<RAMSZ)M8[a]=v};
@@ -46,7 +48,7 @@ function fault(pc,i){cpu.halted=true;
 
 function step(){
  if(cpu.cyc>=cpu.tn){cpu.tp=1;cpu.tn+=cpu.tper*CPMS}
- if(cpu.ie&&(cpu.tp||kb.length)){cpu.epc=cpu.pc;cpu.ie=0;cpu.pc=cpu.iv}
+ if(cpu.ie&&(cpu.tp||kb.length)){cpu.epc=(rd(cpu.pc)>>>24)==0x53?cpu.pc+4:cpu.pc;cpu.ie=0;cpu.pc=cpu.iv}
  const r=cpu.r,pc=cpu.pc,i=rd(pc),op=i>>>24,d=(i>>>20)&15,a=(i>>>16)&15,im=(i<<16)>>16,hi=op>>4,f=op&15;
  let n=(pc+4)>>>0;
  if((hi==1||hi==2)&&f<10){
@@ -77,11 +79,11 @@ function step(){
 
 // ===== Assembler (builds the boot ROM and the kernel image) =====
 const K={VRAM:0xF0000000,KBD:0xF0010000,TICK:0xF0010004,SYS:0xF0010008,CYC:0xF001000C,CUR:0xF0010010,
- DREG:0xF0020000,IRAM:0xF0030000,IDSK:0xF0030004,IKHZ:0xF0030008,ICPU:0xF003000C,UNAME:0xF0040000,TOAST:0xF0010014,IVEC:0xF0010018,TPER:0xF001001C,CAUSE:0xF0010020,DIRB:0x20000,FBUF:0x30000};
+ DREG:0xF0020000,IRAM:0xF0030000,IDSK:0xF0030004,IKHZ:0xF0030008,ICPU:0xF003000C,UNAME:0xF0040000,TOAST:0xF0010014,IVEC:0xF0010018,TPER:0xF001001C,CAUSE:0xF0010020,EPC:0xF0010024,DIRB:0x20000,FBUF:0x30000};
 const F=['add','sub','and','or','xor','shl','shr','mul','div','mod'];
 function asm(src,base){
  const sym={...K},st=[];let ad=base;
- for(let l of src.split('\n')){l=l.trim();if(!l)continue;let m;
+ for(let l of src.split('\n')){l=l.replace(/\s*;(?=(?:[^"]*"[^"]*")*[^"]*$).*/,'').trim();if(!l)continue;let m;
   while(m=/^(\w+):\s*/.exec(l)){sym[m[1]]=ad;l=l.slice(m[0].length)}
   if(!l)continue;
   const sp=l.indexOf(' ')<0?l.length:l.indexOf(' '),o=l.slice(0,sp),a=l.slice(sp+1).trim();
@@ -144,7 +146,7 @@ const Q=(k,d=1)=>`li r1,${k}\nlw r1,r1,0\nli r2,${d}\ndiv r1,r1,r2\ncall pdec\n`
 const DIO=(l,a,c)=>`li r1,${l}\nli r2,${a}\nli r3,${c}\ncall dio\n`;
 const CMD=[['help','list commands'],['echo','print arguments'],['clear','clear the screen'],['uname','system information'],
  ['cpuinfo','CPU details'],['free','RAM size'],['df','storage size'],['uptime','time since boot'],
- ['cycles','CPU cycles executed'],['ls','list files'],['cat','print a file: cat <file>'],['write','write <file> <text> (overwrite)'],['append','append <file> <text>'],['rm','delete a file: rm <file>'],['whoami','current user'],['hostname','machine name'],['toast','show an Arbiter toast: toast <text>'],['reboot','restart the machine'],['halt','power off'],['quit','exit to Arbiter']];
+ ['cycles','CPU cycles executed'],['ls','list files'],['cat','print a file: cat <file>'],['write','write <file> <text> (overwrite)'],['append','append <file> <text>'],['rm','delete a file: rm <file>'],['boot','run a VLX image: boot <file>'],['whoami','current user'],['hostname','machine name'],['toast','show an Arbiter toast: toast <text>'],['reboot','restart the machine'],['halt','power off'],['quit','exit to Arbiter']];
 const H={
  help:C(14)+P('VLsh commands (all start with /):\n')+C(7)+CMD.map(([n,d])=>P('  '+n.padEnd(10)+d+'\n')).join(''),
  echo:`mov r7,r9\ne1: lb r1,r7,0\nbeq r1,r0,e3\nli r2,32\nbeq r1,r2,e2\nadd r7,r7,1\njmp e1\ne2: add r7,r7,1\ne3: mov r1,r7\ncall puts\nli r1,10\ncall putc\n`,
@@ -262,6 +264,41 @@ li r2,FBUF
 li r3,2
 call dio
 ${DIO(64,'DIRB',2)}`,
+ boot:`mov r1,r9
+call skw
+call fnd
+beq r3,r0,nofile
+mov r1,r3
+call dlba
+mov r8,r1
+li r2,FBUF
+li r3,1
+call dio
+li r4,FBUF
+lw r5,r4,0
+li r6,0x49584C56
+bne r5,r6,badimg
+lw r10,r4,4
+lw r11,r4,8
+lw r12,r4,12
+li r6,0x40000
+blt r10,r6,badimg
+li r6,0x800000
+bge r12,r6,badimg
+${P('Booting...\n')}li r4,DREG
+add r1,r8,1
+sw r1,r4,0
+sw r10,r4,4
+add r5,r12,511
+shr r5,r5,9
+sw r5,r4,8
+li r5,1
+sw r5,r4,12
+di
+li r1,TPER
+sw r0,r1,0
+jr r11
+`,
  quit:P('Goodbye.\n')+'li r1,SYS\nli r2,3\nsw r2,r1,0\nhang3: jmp hang3\n',
  hostname:P('vlx32\n'),
  reboot:P('Rebooting...\n')+'li r1,SYS\nli r2,1\nsw r2,r1,0\nhang1: jmp hang1\n',
@@ -280,7 +317,7 @@ ${DIO(64,'DIRB',1)}ei
 ${C(11)}${P('VirtuLab X32 (VLX32) Kernel 0.1.0 "Genesis"\n')}${C(7)}${P('Copyright (c) 2026 VirtuLab. All rights reserved.\n\n')}${
 P('Software: VLX kernel 0.1.0 (bare metal), VLsh 0.1 (lite bash)\n          ISA VLX-1, 32-bit RISC, 16 registers\n')}${
 P('Hardware: CPU  VLX-1 x')}${Q('ICPU')}${P(' @ ')}${Q('IKHZ')}${P(' kHz\n          RAM  ')}${Q('IRAM',1024)}${P(' KB\n          DISK ')}${Q('IDSK')}${
-P(' KB (vd0)\n          VID  80x45 text, 640x360 @ 30 Hz, GPU: none\n          IRQ  timer 100 Hz, keyboard\n          FS   VLFS-lite, 128 files x 4 KB\n\n')}${C(10)}${P('Type /help for a list of commands.\n\n')}${C(7)}
+P(' KB (vd0)\n          VID  80x45 text, 640x360 @ 30 Hz, GPU: none\n          IRQ  timer 100 Hz, keyboard\n          FS   VLFS-lite, 128 files x 256 KB\n\n')}${C(10)}${P('Type /help for a list of commands.\n\n')}${C(7)}
 main: ${C(10)}li r1,UNAME
 call puts
 ${P('@vlx32')}${C(7)}${P(':')}${C(9)}${P('~')}${C(7)}${P('# ')}
@@ -306,6 +343,8 @@ li r2,10
 beq r1,r2,rl3
 li r2,8
 beq r1,r2,rl2
+li r2,32
+blt r1,r2,rl1
 li r2,120
 bge r8,r2,rl1
 li r2,buf
@@ -328,7 +367,7 @@ beq r1,r0,main
 li r2,47
 bne r1,r2,unk
 add r9,r9,1
-${CMD.map(([n])=>`mov r1,r9\nli r2,s_${n}\ncall wcmp\nbne r3,r0,c_${n}\n`).join('')}
+${DIO(64,'DIRB',1)}${CMD.map(([n])=>`mov r1,r9\nli r2,s_${n}\ncall wcmp\nbne r3,r0,c_${n}\n`).join('')}
 unk: ${C(12)}${P('vlsh: command not found: ')}mov r1,r9
 call puts
 li r1,10
@@ -426,6 +465,7 @@ ret
 wcy: li r3,1
 ret
 nofile: ${C(12)}${P('vlsh: file error (missing, full or too big)\n')}jmp main
+badimg: ${C(12)}${P('vlsh: not a bootable VLX image\n')}jmp main
 isr: sub sp,sp,16
 sw r1,sp,0
 sw r2,sp,4
@@ -479,7 +519,7 @@ ret
 dlba: li r2,DIRB
 sub r1,r1,r2
 shr r1,r1,5
-shl r1,r1,3
+shl r1,r1,9
 add r1,r1,128
 ret
 fnd: sub sp,sp,8
@@ -512,17 +552,221 @@ ${CMD.map(([n])=>`s_${n}: .asciz "${n}"`).join('\n')}
 ${D.join('\n')}
 `;
 
+// ===== VLJS: JavaScript-subset to VLX-1 assembly compiler (single pass, ints only) =====
+function compile(src,o={}){
+ const T=[],C=[],D=[],GC={},GV={};let sc=[],slot=0,E='',lc=0,p=0,loops=[];
+ const re=/(\s+|\/\/[^\n]*|\/\*[\s\S]*?\*\/)|(0[xX][0-9a-fA-F]+|\d+)|([A-Za-z_]\w*)|("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)')|(>>>=|<<=|>>=|>>>|===|!==|==|!=|<=|>=|&&|\|\||<<|>>|\+\+|--|[-+*\/%&|^]=|[-+*\/%&|^~!<>=(){}\[\];,?:])/y;
+ let i=0,ln=1,m;
+ while(i<src.length){re.lastIndex=i;m=re.exec(src);if(!m)throw Error('line '+ln+': bad character '+src[i]);i=re.lastIndex;
+  if(m[1])ln+=(m[1].match(/\n/g)||[]).length;
+  else if(m[2])T.push({t:'n',v:Number(m[2]),l:ln});
+  else if(m[3])T.push({t:'i',v:m[3],l:ln});
+  else if(m[4])T.push(m[4][0]=="'"?{t:'n',v:JSON.parse('"'+m[4].slice(1,-1).replace(/"/g,'\\"')+'"').charCodeAt(0),l:ln}:{t:'s',v:JSON.parse(m[4]),l:ln});
+  else T.push({t:'p',v:m[5]=='==='?'==':m[5]=='!=='?'!=':m[5],l:ln})}
+ const err=x=>{throw Error('line '+(T[p]?T[p].l:'end')+': '+x)};
+ const em=x=>C.push(x),lab=()=>'L'+lc++,nx=()=>T[p++];
+ const is=v=>{const k=T[p];return k&&(k.t=='p'||k.t=='i')&&k.v==v};
+ const eat=v=>is(v)&&++p, ex=v=>{if(!eat(v))err('expected '+v)};
+ const push=()=>em('sub sp,sp,4\nsw r1,sp,0'), pop2='mov r2,r1\nlw r1,sp,0\nadd sp,sp,4';
+ const PR={'||':1,'&&':2,'|':3,'^':4,'&':5,'==':6,'!=':6,'<':7,'<=':7,'>':7,'>=':7,'<<':8,'>>':8,'>>>':8,'+':9,'-':9,'*':10,'/':10,'%':10};
+ const AR={'+':'add','-':'sub','*':'mul','/':'div','%':'mod','&':'and','|':'or','^':'xor','<<':'shl','>>':'shr','>>>':'shr'};
+ const CM={'==':'beq r3,r2','!=':'bne r3,r2','<':'blt r3,r2','>':'blt r2,r3','<=':'bge r2,r3','>=':'bge r3,r2'};
+ const binop=op=>{if(AR[op])em(`${AR[op]} r1,r1,r2`);else{const L=lab();em(`mov r3,r1\nli r1,1\n${CM[op]},${L}\nli r1,0\n${L}: nop`)}};
+ const ld=n=>{for(let k=sc.length-1;k>=0;k--)if(n in sc[k])return em(`lw r1,r13,${sc[k][n]}`);
+  if(n in GC)em(`li r1,${GC[n]}`);else if(GV[n]=='s')em(`li r1,g_${n}`);else if(n in GV)em(`li r2,g_${n}\nlw r1,r2,0`);else em(`li r1,f_${n}`)};
+ const st=n=>{for(let k=sc.length-1;k>=0;k--)if(n in sc[k])return em(`sw r1,r13,${sc[k][n]}`);
+  if(GV[n]=='w')em(`li r2,g_${n}\nsw r1,r2,0`);else err('cannot assign to '+n)};
+ const cn=()=>{const neg=eat('-'),k=nx();let v=k&&k.t=='n'?k.v:k&&k.t=='i'&&k.v in GC?GC[k.v]:err('constant expected');return neg?-v:v};
+ function call(n){
+  if(n=='asm'||n=='label'){ex('(');const k=nx();if(!k||k.t!='s')err(n+' needs a string');ex(')');em(n=='asm'?k.v:`li r1,${k.v}`);return}
+  ex('(');let c=0;if(!eat(')')){do{expr();push();c++}while(eat(','));ex(')')}
+  const B={peek:['lw r1,sp,0\nlw r1,r1,0',1],peekb:['lw r1,sp,0\nlb r1,r1,0',1],poke:['lw r1,sp,4\nlw r2,sp,0\nsw r2,r1,0',2],pokeb:['lw r1,sp,4\nlw r2,sp,0\nsb r2,r1,0',2],ei:['ei',0],di:['di',0],wfi:['wfi',0],hlt:['hlt',0]};
+  if(B[n]){if(B[n][1]!=c)err(n+' takes '+B[n][1]+' argument(s)');em(B[n][0])}else em('call f_'+n);
+  if(c)em('add sp,sp,'+4*c)}
+ function prim(){const k=nx();if(!k)err('unexpected end');
+  if(k.t=='n')return em(`li r1,${k.v}`);
+  if(k.t=='s'){const l='str'+D.length;D.push(`${l}: .asciz ${JSON.stringify(k.v)}`);return em(`li r1,${l}`)}
+  if(k.t=='p'&&k.v=='('){expr();return ex(')')}
+  if(k.t=='i')return is('(')?call(k.v):ld(k.v);
+  p--;err('unexpected '+k.v)}
+ function un(){
+  if(eat('-')){un();em('sub r1,r0,r1')}else if(eat('~')){un();em('xor r1,r1,-1')}else if(eat('+'))un();
+  else if(eat('!')){un();const L=lab();em(`mov r3,r1\nli r1,1\nbeq r3,r0,${L}\nli r1,0\n${L}: nop`)}else prim()}
+ function bin(mp){un();for(;;){const k=T[p],op=k&&k.t=='p'&&PR[k.v];if(!op||op<mp)return;p++;
+  if(k.v=='&&'||k.v=='||'){const L=lab();em(`${k.v=='&&'?'beq':'bne'} r1,r0,${L}`);bin(op+1);em(L+': nop');continue}
+  push();bin(op+1);em(pop2);binop(k.v)}}
+ function expr(){const k=T[p],n=T[p+1];
+  if(k&&k.t=='i'&&n&&n.t=='p'){
+   if(/^([-+*\/%&|^]|<<|>>>?)?=$/.test(n.v)){p+=2;const op=n.v.slice(0,-1);
+    if(op){ld(k.v);push();expr();em(pop2);binop(op)}else expr();return st(k.v)}
+   if(n.v=='++'||n.v=='--'){p+=2;ld(k.v);em(`${n.v=='++'?'add':'sub'} r1,r1,1`);return st(k.v)}}
+  bin(1);if(eat('?')){const a=lab(),b=lab();em(`beq r1,r0,${a}`);expr();em(`jmp ${b}\n${a}: nop`);ex(':');expr();em(b+': nop')}}
+ function decl(){const n=nx().v,o=-4*(++slot);sc[sc.length-1][n]=o;if(eat('='))expr();else em('li r1,0');em(`sw r1,r13,${o}`)}
+ function stmt(){
+  if(eat(';'))return;
+  if(eat('{')){sc.push({});while(!eat('}'))stmt();sc.pop();return}
+  if(eat('let')||eat('var')){decl();while(eat(','))decl();return ex(';')}
+  if(eat('if')){ex('(');expr();ex(')');const a=lab();em(`beq r1,r0,${a}`);stmt();
+   if(eat('else')){const b=lab();em(`jmp ${b}\n${a}: nop`);stmt();em(b+': nop')}else em(a+': nop');return}
+  if(eat('while')){const a=lab(),b=lab();em(a+': nop');ex('(');expr();ex(')');em(`beq r1,r0,${b}`);loops.push([a,b]);stmt();loops.pop();em(`jmp ${a}\n${b}: nop`);return}
+  if(eat('for')){sc.push({});ex('(');if(eat('let')||eat('var'))decl();else if(!is(';'))expr();ex(';');
+   const a=lab(),c=lab(),b=lab();em(a+': nop');if(!is(';')){expr();em(`beq r1,r0,${b}`)}ex(';');
+   const mk=C.length;if(!is(')'))expr();ex(')');const step=C.splice(mk);
+   loops.push([c,b]);stmt();loops.pop();em(c+': nop');C.push(...step);em(`jmp ${a}\n${b}: nop`);sc.pop();return}
+  if(eat('break')){if(!loops.length)err('break outside loop');em('jmp '+loops[loops.length-1][1]);return ex(';')}
+  if(eat('continue')){if(!loops.length)err('continue outside loop');em('jmp '+loops[loops.length-1][0]);return ex(';')}
+  if(eat('return')){if(is(';'))em('li r1,0');else expr();em('jmp '+E);return ex(';')}
+  expr();ex(';')}
+ function fn(){const n=nx().v;ex('(');const ps=[];if(!eat(')')){do ps.push(nx().v);while(eat(','));ex(')')}
+  const mp={};ps.forEach((q,k)=>mp[q]=8+4*(ps.length-1-k));sc=[mp];slot=0;E='E_'+n;
+  const fi=C.length;em(`f_${n}: sub sp,sp,8\nsw lr,sp,4\nsw r13,sp,0\nmov r13,sp\nsub sp,sp,@FS@`);
+  ex('{');while(!eat('}'))stmt();
+  em(`li r1,0\n${E}: mov sp,r13\nlw lr,sp,4\nlw r13,sp,0\nadd sp,sp,8\nret`);C[fi]=C[fi].replace('@FS@',4*slot);sc=[]}
+ while(p<T.length){
+  if(eat('function'))fn();
+  else if(eat('const')){const n=nx().v;ex('=');GC[n]=cn();ex(';')}
+  else if(eat('let')||eat('var')){const n=nx().v;
+   if(eat('=')){if(is('space')){p++;ex('(');const v=cn();ex(')');GV[n]='s';D.push(`g_${n}: .space ${(v+3)&~3}`)}
+    else{GV[n]='w';D.push(`g_${n}: .word ${cn()}`)}}
+   else{GV[n]='w';D.push(`g_${n}: .word 0`)}
+   ex(';')}
+  else if(eat(';')){}
+  else if(is('asm')){expr();ex(';')}
+  else err('unexpected '+T[p].v)}
+ return `_start: li sp,${o.stack||0xFFF000}\ncall f_main\nhlt\n`+C.join('\n')+'\n'+D.join('\n')+'\n'}
+
 // ===== Factory install: kernel written to storage (LBA 0 = header, LBA 1.. = kernel) =====
 const kernel=asm(KSRC,0x1000), sectors=Math.ceil(kernel.length/512);
 new Uint32Array(disk.buffer)[0]=sectors;
 disk.set(kernel,512);
 if(sectors>=63)throw Error('kernel too big');
-function fsPut(i,name,txt){const e=64*512+i*32,dv=new DataView(disk.buffer);
- for(let k=0;k<name.length;k++)disk[e+k]=name.charCodeAt(k);
- dv.setUint32(e+24,txt.length,true);dv.setUint32(e+28,1,true);
- for(let k=0;k<txt.length;k++)disk[(128+i*8)*512+k]=txt.charCodeAt(k)}
-fsPut(0,'README.txt','Welcome to VLFS-lite: 128 files, 4 KB each.\nTry /ls /cat /write /append /rm\n');
-fsPut(1,'motd','VirtuLab X32 - interrupts and filesystem online.\n');
+const SLOT=512*512; // 256 KB per file; directory = LBA 64 (128 entries x 32 B), data from LBA 128
+function fsInstall(name,u8){
+ name=name.replace(/[^\x21-\x7e]/g,'_').slice(-23);
+ if(u8.length>SLOT)throw Error('file too big (max 256 KB)');
+ const dv=new DataView(disk.buffer);let slot=-1,free=-1;
+ for(let i=0;i<128;i++){const e=64*512+i*32;
+  if(!dv.getUint32(e+28,true)){if(free<0)free=i;continue}
+  let n='';for(let k=0;k<24&&disk[e+k];k++)n+=String.fromCharCode(disk[e+k]);if(n==name)slot=i}
+ if(slot<0)slot=free;if(slot<0)throw Error('disk directory full');
+ const e=64*512+slot*32,b=(128+slot*512)*512;
+ disk.fill(0,e,e+32);for(let k=0;k<name.length;k++)disk[e+k]=name.charCodeAt(k);
+ dv.setUint32(e+24,u8.length,true);dv.setUint32(e+28,1,true);
+ disk.fill(0,b,b+SLOT);disk.set(u8,b)}
+// VLX image: 512-byte header ('VLXI', load addr, entry addr, size) + payload
+function pack(p,load,entry){const o=new Uint8Array(512+p.length),dv=new DataView(o.buffer);
+ dv.setUint32(0,0x49584C56,true);dv.setUint32(4,load,true);dv.setUint32(8,entry,true);dv.setUint32(12,p.length,true);o.set(p,512);return o}
+const enc=t=>Uint8Array.from(t,c=>c.charCodeAt(0));
+const README=`Welcome to VirtuLab X32 (VLX32)
+===============================
+A 32-bit computer simulated in JavaScript: VLX-1 CPU (16 registers, timer and
+keyboard interrupts), 16 MB RAM, 64 MB disk, 80x45 text display.
+
+SHELL (VLsh) - every command starts with /
+  /help                list all commands
+  /ls                  list files
+  /cat <file>          print a file
+  /write <f> <text>    create or overwrite a text file (one line)
+  /append <f> <text>   add a line to a file
+  /rm <file>           delete a file
+  /boot <image>        load a VLX image from disk and run it
+                       (try /boot virtuos.vlx - multitasking OS)
+  /uptime /cycles /cpuinfo /free /df /uname /whoami /toast /quit
+
+FILES
+  VLFS-lite is flat: 128 files, up to 256 KB each. The text commands only
+  handle the first 4 KB of a file.
+
+GETTING FILES IN
+  Drag and drop files onto the page, or press Ctrl+O to pick them.
+  A dropped .asm file is assembled (loads at 0x100000) and installed as
+  <name>.vlx. Then /ls to see it and /boot <name>.vlx to run it.
+  From the browser console: VLX.asm, VLX.pack, VLX.fsInstall.
+
+VLX IMAGES
+  A 512-byte header followed by the program. Header words (little endian):
+  magic 'VLXI', load address, entry address, size in bytes. The load address
+  must be 0x40000 or higher. /boot disables interrupts and stops the timer,
+  then jumps to the entry address.
+
+ASSEMBLY
+  One statement per line, ; starts a comment, labels are name:
+  add sub and or xor shl shr mul div mod (reg or imm), li mov, lw sw lb sb,
+  beq bne blt bge, call jmp jr ret, ei di iret wfi hlt, .word .asciz .space
+  r0 is always zero, r14 = lr, r15 = sp.
+
+VLJS (JavaScript subset -> VLX-1 assembly)
+  Drop a .js file: it is compiled and installed as <name>.vlx plus <name>.s.
+  32-bit ints only. let, const, function, if/else, while, for, return, break,
+  continue, ?: + - * / % & | ^ << >> == != < <= > >= && || ! ~ ++ -- and op=.
+  / and % are unsigned, >> is a logical shift. Strings are addresses of
+  NUL-terminated text. Global buffer: let buf = space(64). Builtins: peek
+  poke peekb pokeb ei di wfi hlt asm("...") label("name"). Needs main().
+  Inside asm: globals are g_<name>, functions f_<name>. See demo.js.
+
+MEMORY MAP
+  0x00000000  RAM (16 MB, kernel at 0x1000)
+  0xF0000000  text VRAM, one word per cell: (attr << 8) | char
+  0xF0010000  keyboard, timer, system registers
+  0xF0020000  disk DMA    0xF0030000  hardware info
+`;
+const DEMO=`const VRAM = 0xF0000000;
+let pos = 0;
+function putc(c) { poke(VRAM + pos * 4, 0x1F00 | c); pos++; }
+function puts(s) { while (peekb(s)) { putc(peekb(s)); s++; } }
+function pdec(n) { if (n >= 10) pdec(n / 10); putc(48 + n % 10); }
+function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }
+function main() {
+  for (let i = 0; i < 3600; i++) poke(VRAM + i * 4, 0x1F20);
+  puts("VLJS demo - fib(i) for i = 0..15:");
+  pos = 80;
+  for (let i = 0; i <= 15; i++) { pdec(fib(i)); putc(32); }
+  pos = 240;
+  puts("Press any key to reboot.");
+  hlt();
+}
+`;
+const HELLO=`li r2,VRAM
+li r3,3600
+li r4,0x1F20
+c1: sw r4,r2,0
+add r2,r2,4
+sub r3,r3,1
+bne r3,r0,c1
+li r1,msg
+li r2,VRAM
+li r3,0x1F00
+c2: lb r4,r1,0
+beq r4,r0,c3
+or r4,r4,r3
+sw r4,r2,0
+add r2,r2,4
+add r1,r1,1
+jmp c2
+c3: hlt
+msg: .asciz "VLX test image booted OK. Press any key to reboot."`;
+fsInstall('README.txt',enc(README));
+fsInstall('motd',enc('VirtuLab X32 - interrupts, filesystem and image boot online.\n'));
+fsInstall('hello.vlx',pack(asm(HELLO,0x100000),0x100000,0x100000));
+fsInstall('demo.js',enc(DEMO));
+try{fsInstall('demo.vlx',pack(asm(compile(DEMO),0x100000),0x100000,0x100000))}catch(e){console.error('demo build failed',e)}
+const VOS="// VirtuOS 0.1 - preemptive multitasking OS for the VLX32, written in VLJS.\n// Boot it from the VLX kernel with: /boot virtuos.vlx\nconst VRAM = 0xF0000000;\nconst KBD = 0xF0010000;\nconst SYS = 0xF0010008;\nconst CUR = 0xF0010010;\nconst IVEC = 0xF0010018;\nconst TPER = 0xF001001C;\nconst CAUSE = 0xF0010020;\nconst DREG = 0xF0020000;\nconst UNAME = 0xF0040000;\nconst STK0 = 0x200000;\nconst STKSZ = 0x4000;\nconst DIRB = 0x300000;\nconst FBUF = 0x310000;\n\nlet ticks = 0;\nlet cur = 0;\nlet ntask = 0;\nlet tcb = space(128);\nlet kring = space(64);\nlet kh = 0;\nlet kt = 0;\nlet cx = 0;\nlet cy = 1;\nlet attr = 0x1F;\nlet line = space(128);\nlet len = 0;\nlet pos = 0;\nlet px = 0;\nlet hist = space(1024);\nlet hn = 0;\nlet hi = 0;\n\n// ---- interrupt entry: saves r1-r14 and EPC on the task stack, asks irq() for the next stack ----\nasm(\"isr: sub sp,sp,64\\nsw r1,sp,0\\nsw r2,sp,4\\nsw r3,sp,8\\nsw r4,sp,12\\nsw r5,sp,16\\nsw r6,sp,20\\nsw r7,sp,24\\nsw r8,sp,28\\nsw r9,sp,32\\nsw r10,sp,36\\nsw r11,sp,40\\nsw r12,sp,44\\nsw r13,sp,48\\nsw r14,sp,52\\nli r1,EPC\\nlw r2,r1,0\\nsw r2,sp,56\\nmov r1,sp\\nsub sp,sp,4\\nsw r1,sp,0\\ncall f_irq\\nadd sp,sp,4\\nmov sp,r1\\nrest: lw r2,sp,56\\nli r1,EPC\\nsw r2,r1,0\\nlw r1,sp,0\\nlw r2,sp,4\\nlw r3,sp,8\\nlw r4,sp,12\\nlw r5,sp,16\\nlw r6,sp,20\\nlw r7,sp,24\\nlw r8,sp,28\\nlw r9,sp,32\\nlw r10,sp,36\\nlw r11,sp,40\\nlw r12,sp,44\\nlw r13,sp,48\\nlw r14,sp,52\\nadd sp,sp,64\\niret\\nlaunch: li r1,g_tcb\\nlw sp,r1,0\\njmp rest\");\n\nfunction irq(sp) {\n  let c = peek(CAUSE);\n  if (c & 2) {\n    let k = peek(KBD);\n    while (k) { pokeb(kring + (kt & 63), k); kt++; k = peek(KBD); }\n  }\n  if (c & 1) {\n    ticks++;\n    poke(tcb + cur * 16 + 8, peek(tcb + cur * 16 + 8) + 1);\n    if (ticks % 2 == 0) {\n      poke(tcb + cur * 16, sp);\n      let n = cur;\n      let i = 0;\n      while (i < ntask) {\n        n++;\n        if (n >= ntask) n = 0;\n        if (peek(tcb + n * 16 + 4) == 1) break;\n        i++;\n      }\n      cur = n;\n      sp = peek(tcb + cur * 16);\n    }\n  }\n  return sp;\n}\n\nfunction spawn(fn, name) {\n  let id = ntask;\n  ntask++;\n  let f = STK0 + (id + 1) * STKSZ - 64;\n  for (let i = 0; i < 64; i += 4) poke(f + i, 0);\n  poke(f + 52, task_exit);\n  poke(f + 56, fn);\n  poke(tcb + id * 16, f);\n  poke(tcb + id * 16 + 4, 1);\n  poke(tcb + id * 16 + 12, name);\n}\nfunction task_exit() { poke(tcb + cur * 16 + 4, 0); while (1) wfi(); }\nfunction sleep(n) { let t = ticks + n; while (ticks < t) wfi(); }\n\n// ---- screen helpers (old-school blue text mode, classic gray bars) ----\nfunction cell(x, y, c, a) { poke(VRAM + (y * 80 + x) * 4, (a << 8) | c); }\nfunction fill(y, x0, x1, c, a) { for (let x = x0; x < x1; x++) cell(x, y, c, a); }\nfunction text(x, y, s, a) { while (peekb(s)) { cell(x, y, peekb(s), a); x++; s++; } }\nfunction d2(x, y, n, a) { cell(x, y, 48 + n / 10, a); cell(x + 1, y, 48 + n % 10, a); }\nfunction box(x, y, w, h, a) {\n  for (let i = 1; i < w - 1; i++) { cell(x + i, y, 0xCD, a); cell(x + i, y + h - 1, 0xCD, a); }\n  for (let j = 1; j < h - 1; j++) { cell(x, y + j, 0xBA, a); cell(x + w - 1, y + j, 0xBA, a); }\n  cell(x, y, 0xC9, a); cell(x + w - 1, y, 0xBB, a);\n  cell(x, y + h - 1, 0xC8, a); cell(x + w - 1, y + h - 1, 0xBC, a);\n}\nfunction scroll() {\n  for (let i = 80; i < 3440; i++) poke(VRAM + i * 4, peek(VRAM + (i + 80) * 4));\n  fill(43, 0, 80, 32, 0x1F);\n}\nfunction putc(c) {\n  if (c == 10) { cx = 0; cy++; }\n  else { cell(cx, cy, c, attr); cx++; if (cx >= 80) { cx = 0; cy++; } }\n  if (cy > 43) { scroll(); cy = 43; }\n}\nfunction puts(s) { while (peekb(s)) { putc(peekb(s)); s++; } }\nfunction padp(s, w) { let k = 0; while (peekb(s + k)) { putc(peekb(s + k)); k++; } while (k < w) { putc(32); k++; } }\nfunction pnum(n) { if (n >= 10) pnum(n / 10); putc(48 + n % 10); }\nfunction err(s) { attr = 0x1C; puts(s); putc(10); attr = 0x1F; }\nfunction screen() {\n  for (let y = 1; y < 44; y++) fill(y, 0, 80, 32, 0x1F);\n  fill(0, 0, 80, 32, 0x70);\n  fill(44, 0, 80, 32, 0x70);\n  text(1, 0, \"VirtuOS 0.1\", 0x70);\n  text(1, 44, \"/help for commands\", 0x70);\n  text(50, 44, \"tasks:\", 0x70);\n}\n\n// ---- background tasks ----\nfunction clock() {\n  while (1) {\n    let s = ticks / 100;\n    text(66, 0, \"up \", 0x70);\n    d2(69, 0, s / 3600 % 100, 0x70); cell(71, 0, 58, 0x70);\n    d2(72, 0, s / 60 % 60, 0x70); cell(74, 0, 58, 0x70);\n    d2(75, 0, s % 60, 0x70);\n    sleep(20);\n  }\n}\nfunction spinner() {\n  let sp = \"|/-\\\\\";\n  let i = 0;\n  while (1) { cell(78, 44, peekb(sp + i % 4), 0x70); i++; sleep(10); }\n}\n\n// ---- line editor: Left/Right/Home/End/Del edit, Up/Down walk the history ----\nfunction getk() { while (kh == kt) wfi(); let c = peekb(kring + (kh & 63)); kh++; return c; }\nfunction redraw(old) {\n  let i = 0;\n  while (i < len) { cell(px + i, cy, peekb(line + i), 0x1F); i++; }\n  while (i <= old) { cell(px + i, cy, 32, 0x1F); i++; }\n  poke(CUR, cy * 80 + px + pos);\n}\nfunction ins(c) {\n  let i = len;\n  while (i > pos) { pokeb(line + i, peekb(line + i - 1)); i--; }\n  pokeb(line + pos, c); len++; pos++; pokeb(line + len, 0);\n}\nfunction del(p) { let i = p; while (i < len) { pokeb(line + i, peekb(line + i + 1)); i++; } len--; }\nfunction load(h) {\n  let i = 0;\n  while (peekb(hist + h * 128 + i)) { pokeb(line + i, peekb(hist + h * 128 + i)); i++; }\n  pokeb(line + i, 0); len = i; pos = i;\n}\nfunction hpush() {\n  if (hn == 8) { for (let i = 0; i < 896; i++) pokeb(hist + i, peekb(hist + i + 128)); hn = 7; }\n  let i = 0;\n  while (peekb(line + i)) { pokeb(hist + hn * 128 + i, peekb(line + i)); i++; }\n  pokeb(hist + hn * 128 + i, 0); hn++;\n}\nfunction readline() {\n  len = 0; pos = 0; hi = hn; pokeb(line, 0);\n  redraw(0);\n  while (1) {\n    let c = getk();\n    let old = len;\n    if (c == 10) { break; }\n    else if (c == 8) { if (pos > 0) { del(pos - 1); pos--; } }\n    else if (c == 23) { if (pos < len) del(pos); }\n    else if (c == 19) { if (pos > 0) pos--; }\n    else if (c == 20) { if (pos < len) pos++; }\n    else if (c == 21) pos = 0;\n    else if (c == 22) pos = len;\n    else if (c == 17) { if (hi > 0) { hi--; load(hi); } }\n    else if (c == 18) { if (hi < hn) { hi++; if (hi == hn) { len = 0; pos = 0; pokeb(line, 0); } else load(hi); } }\n    else if (c >= 32 && c < 127 && len < 78 - px) ins(c);\n    redraw(old);\n  }\n}\n\n// ---- shell ----\nfunction cmd(s) {\n  let i = 0;\n  while (peekb(s + i)) { if (peekb(line + 1 + i) != peekb(s + i)) return 0; i++; }\n  let c = peekb(line + 1 + i);\n  return c == 0 || c == 32;\n}\nfunction args() { let p = line; while (peekb(p) && peekb(p) != 32) p++; if (peekb(p) == 32) p++; return p; }\nfunction dirload() { poke(DREG, 64); poke(DREG + 4, DIRB); poke(DREG + 8, 8); poke(DREG + 12, 1); }\nfunction same(e, a) {\n  let k = 0;\n  while (peekb(e + k) && peekb(e + k) == peekb(a + k)) k++;\n  return peekb(e + k) == 0 && (peekb(a + k) == 0 || peekb(a + k) == 32);\n}\nfunction fnd(a) {\n  dirload();\n  for (let i = 0; i < 128; i++) { let e = DIRB + i * 32; if (peek(e + 28) && same(e, a)) return i; }\n  return -1;\n}\nfunction help() {\n  attr = 0x1B; puts(\"VirtuOS commands (all start with /):\\n\"); attr = 0x1F;\n  puts(\"  /help            this list\\n  /ver             OS version\\n  /ps              tasks and CPU ticks\\n  /uptime          time since boot\\n  /ls  /cat <f>    list / print files\\n  /echo <text>     print text\\n  /clear           clear the screen\\n  /reboot  /halt   restart / power off\\n\");\n  attr = 0x17; puts(\"Keys: Up/Down = history, Left/Right/Home/End/Del = edit the line.\\n\"); attr = 0x1F;\n}\nfunction ps() {\n  attr = 0x1B; puts(\"ID  NAME     STATE  TICKS\\n\"); attr = 0x1F;\n  for (let i = 0; i < ntask; i++) {\n    pnum(i); puts(\"   \");\n    padp(peek(tcb + i * 16 + 12), 9);\n    padp(peek(tcb + i * 16 + 4) ? \"run\" : \"dead\", 7);\n    pnum(peek(tcb + i * 16 + 8)); putc(10);\n  }\n}\nfunction ls() {\n  dirload();\n  for (let i = 0; i < 128; i++) { let e = DIRB + i * 32; if (peek(e + 28)) { padp(e, 22); pnum(peek(e + 24)); puts(\" B\\n\"); } }\n}\nfunction cat(a) {\n  let i = fnd(a);\n  if (i < 0) { err(\"no such file\"); return; }\n  poke(DREG, 128 + i * 512); poke(DREG + 4, FBUF); poke(DREG + 8, 8); poke(DREG + 12, 1);\n  pokeb(FBUF + 4095, 0);\n  puts(FBUF);\n  if (cx > 0) putc(10);\n}\nfunction run() {\n  if (len == 0) return;\n  if (peekb(line) != 47) { err(\"commands start with /   try /help\"); return; }\n  if (cmd(\"help\")) help();\n  else if (cmd(\"ver\")) puts(\"VirtuOS 0.1 on VLX32 (VLX-1, 32-bit)\\n\");\n  else if (cmd(\"ps\")) ps();\n  else if (cmd(\"uptime\")) { pnum(ticks / 100); puts(\" s\\n\"); }\n  else if (cmd(\"ls\")) ls();\n  else if (cmd(\"cat\")) cat(args());\n  else if (cmd(\"echo\")) { puts(args()); putc(10); }\n  else if (cmd(\"clear\")) { for (let y = 1; y < 44; y++) fill(y, 0, 80, 32, 0x1F); cx = 0; cy = 1; }\n  else if (cmd(\"reboot\")) { puts(\"Rebooting...\\n\"); poke(SYS, 1); while (1) wfi(); }\n  else if (cmd(\"halt\")) { puts(\"System halted.\\n\"); poke(SYS, 2); while (1) wfi(); }\n  else err(\"unknown command (try /help)\");\n}\nfunction shell() {\n  while (1) {\n    attr = 0x1E; puts(UNAME); puts(\"@vlx32:~# \"); attr = 0x1F;\n    px = cx;\n    readline();\n    if (len > 0) hpush();\n    cx = px + len; putc(10);\n    poke(CUR, 9999);\n    run();\n  }\n}\n\nfunction main() {\n  poke(CUR, 9999);\n  screen();\n  box(1, 2, 46, 4, 0x1B);\n  text(3, 3, \"VirtuOS  version 0.1\", 0x1F);\n  text(3, 4, \"(C) 2026 VirtuLab - VLX32, VLX-1 32-bit CPU\", 0x17);\n  cx = 0; cy = 7; attr = 0x1F;\n  poke(IVEC, label(\"isr\"));\n  puts(\"Interrupt vector installed\\n\");\n  spawn(shell, \"shell\"); spawn(clock, \"clock\"); spawn(spinner, \"spinner\");\n  d2(57, 44, ntask, 0x70);\n  puts(\"Tasks: shell, clock, spinner (round-robin, 20 ms quantum)\\n\");\n  poke(TPER, 10);\n  puts(\"Timer: 100 Hz\\n\\n\");\n  attr = 0x1B; puts(\"Type /help for a list of commands.\\n\\n\"); attr = 0x1F;\n  asm(\"jmp launch\");\n}\n";
+fsInstall('virtuos.js',enc(VOS));
+try{fsInstall('virtuos.vlx',pack(asm(compile(VOS),0x100000),0x100000,0x100000))}catch(e){console.error('virtuos build failed',e)}
+// host-side import: drag and drop, or Ctrl+O. .asm files are assembled into .vlx images.
+let nt;function note(t){const m=document.getElementById('msg');m.textContent=t;m.style.opacity=1;clearTimeout(nt);nt=setTimeout(()=>m.style.opacity=0,4000);
+ try{AB&&AB.toast&&AB.toast(t.slice(0,140))}catch(e){}}
+function importFile(name,u8){
+ try{if(/\.js$/i.test(name)){const sx=compile(new TextDecoder().decode(u8));fsInstall(name.replace(/\.js$/i,'.s'),enc(sx));u8=pack(asm(sx,0x100000),0x100000,0x100000);name=name.replace(/\.js$/i,'.vlx')}
+  else if(/\.asm$/i.test(name)){u8=pack(asm(new TextDecoder().decode(u8),0x100000),0x100000,0x100000);name=name.replace(/\.asm$/i,'.vlx')}
+  fsInstall(name,u8);note('Imported '+name+' ('+u8.length+' bytes). Run /ls')}
+ catch(e){note('Import failed: '+e.message)}}
+const pick=document.createElement('input');pick.type='file';pick.multiple=true;
+const take=fl=>[...fl].forEach(f=>f.arrayBuffer().then(b=>importFile(f.name,new Uint8Array(b))));
+pick.onchange=()=>take(pick.files);
+addEventListener('dragover',e=>e.preventDefault());
+addEventListener('drop',e=>{e.preventDefault();take(e.dataTransfer.files)});
+globalThis.VLX={asm,compile,pack,fsInstall,importFile,K};
 {const b=asm(ROM,0xF1000000);ROMW=new Uint32Array(1024);ROMW.set(new Uint32Array(b.buffer,0,b.length>>2))}
 
 function boot(){M8.fill(0);vram.fill(0x0720);cpu.r.fill(0);cpu.pc=0xF1000000;cpu.cyc=0;cpu.halted=false;cpu.req=0;cpu.ie=0;cpu.tp=0;cpu.tn=Infinity;cpu.tper=0;cpu.iv=0;kb.length=0;cur=0}
@@ -558,26 +802,57 @@ const FONT=new Uint8Array(2048);
 000063361C366300 00003333333E301F 00003F190C263F00 380C0C070C0C3800
 1818180018181800 070C0C380C0C0700 6E3B000000000000
 `.replace(/\s/g,'').match(/../g).forEach((h,i)=>FONT[256+i]=parseInt(h,16));
+{const GL={0xCD:[0,0,255,0,255,0,0,0],0xBA:Array(8).fill(20),0xC9:[0,0,252,20,244,20,20,20],0xBB:[0,0,63,40,47,40,40,40],0xC8:[20,20,20,244,4,252,0,0],0xBC:[40,40,40,47,32,63,0,0],0xDB:Array(8).fill(255),0xB0:[136,34,136,34,136,34,136,34],0xC4:[0,0,0,255,0,0,0,0],0xB3:Array(8).fill(8)};
+ for(const c in GL)GL[c].forEach((v,y)=>FONT[c*8+y]=v)}
 const cv=document.getElementById('c'),cx=cv.getContext('2d'),img=cx.createImageData(640,360),px=new Uint32Array(img.data.buffer);
-function draw(f){const bl=(f>>4)&1;
+function draw(f){const on=((f>>4)&3)!=3;
  for(let i=0;i<3600;i++){
-  const v=vram[i],ch=v&255,fg=PAL[(v>>8)&15],bg=PAL[(v>>12)&15],x0=(i%80)*8,y0=((i/80)|0)*8;
-  for(let y=0;y<8;y++){let b=FONT[ch*8+y];if(bl&&i==cur&&y>5)b=255;const o=(y0+y)*640+x0;
+  const v=vram[i],ch=v&255,x0=(i%80)*8,y0=((i/80)|0)*8,inv=on&&i==cur;
+  const fg=inv?PAL[0]:PAL[(v>>8)&15],bg=inv?PAL[15]:PAL[(v>>12)&15];
+  for(let y=0;y<8;y++){const b=FONT[ch*8+y],o=(y0+y)*640+x0;
    for(let x=0;x<8;x++)px[o+x]=(b>>x&1)?fg:bg}}
  cx.putImageData(img,0,0)}
 
 // ===== Keyboard and 30 FPS main loop =====
+const SK={ArrowUp:17,ArrowDown:18,ArrowLeft:19,ArrowRight:20,Home:21,End:22,Delete:23};
 addEventListener('keydown',e=>{
+ if((e.ctrlKey||e.metaKey)&&e.key=='o'){e.preventDefault();pick.click();return}
  if(e.ctrlKey||e.metaKey||e.altKey)return;
- const k=e.key=='Enter'?10:e.key=='Backspace'?8:e.key.length==1?e.key.charCodeAt(0):0;
- if(k&&k<127){e.preventDefault();if(cpu.halted)boot();else kb.push(k)}});
+ const k=e.key=='Enter'?10:e.key=='Backspace'?8:e.key.length==1?e.key.charCodeAt(0):SK[e.key]||0;
+ if(k&&k<127){e.preventDefault();anyKey(k)}});
 cv.ondblclick=()=>cv.requestFullscreen&&cv.requestFullscreen();
-boot();let fr=0;
+// Power states: off (screen dark) -> post -> run; hold = halt message visible, then dead until a key press
+let pw='off',pwT=9,pf=0,fr=0;
+const vt=(r,c,t,a=7)=>[...t].forEach((ch,i)=>vram[r*80+c+i]=a<<8|ch.charCodeAt(0));
+function powerOff(ms){pw='off';cpu.halted=true;pwT=ms/33}
+function startPost(){pw='post';pf=0;vram.fill(0x0720);cur=-1;cpu.halted=true}
+function anyKey(k){if(pw=='dead')startPost();else if(pw=='run'){if(cpu.halted)powerOff(700);else kb.push(k)}}
+function post(){ // real self-test: the whole RAM is written and verified while the count climbs
+ pf++;const N=26,a=(pf-8)*(RAMSZ/N);
+ if(pf==1)vt(0,0,'VirtuLab BIOS v1.0   (C) 2026 VirtuLab',15);
+ if(pf==2)vt(1,0,'VLX32 firmware - 640x360 text display');
+ if(pf==5)vt(3,0,'CPU      VLX-1 32-bit RISC, '+CPMS+' kHz, 1 core ......... OK');
+ if(pf>=8&&pf<8+N){let ok=1;const i0=a>>2,i1=(a+RAMSZ/N)>>2;
+  for(let i=i0;i<i1;i++)M32[i]=0xA5A5A5A5^i;
+  for(let i=i0;i<i1;i++)if(M32[i]!=((0xA5A5A5A5^i)>>>0))ok=0;
+  vt(4,0,'Memory   '+(((pf-7)*RAMSZ/N)>>10)+' KB'+(ok?'':'  ERROR'),ok?7:12)}
+ if(pf==8+N)vt(4,0,'Memory   '+(RAMSZ>>10)+' KB .......................... OK');
+ if(pf==11+N)vt(5,0,'Storage  vd0 '+(DISK>>20)+' MB ............................ OK');
+ if(pf==14+N)vt(6,0,'Input    keyboard ..... OK    timer ..... OK');
+ if(pf==18+N)vt(8,0,'Boot device: vd0 - loading kernel');
+ if(pf==22+N){boot();pw='run'}}
 setInterval(()=>{
- if(!cpu.halted){
-  for(cpu.end=cpu.cyc+CPS;cpu.cyc<cpu.end&&!cpu.req&&!cpu.halted;)step();
-  const q=cpu.req;cpu.req=0;if(q==1)boot();if(q==2)cpu.halted=true;if(q==3){cpu.halted=true;for(const f of[()=>AB.quit(),()=>quitGame(),()=>arbiterQuit()])try{f();break}catch(e){}}}
- draw(fr++)},1000/30);
+ if(pw=='run'){
+  if(!cpu.halted){
+   for(cpu.end=cpu.cyc+CPS;cpu.cyc<cpu.end&&!cpu.req&&!cpu.halted;)step();
+   const q=cpu.req;cpu.req=0;
+   if(q==1)powerOff(700);
+   if(q==2){pw='hold';pwT=36;cpu.halted=true}
+   if(q==3){cpu.halted=true;for(const f of[()=>AB.quit(),()=>quitGame(),()=>arbiterQuit()])try{f();break}catch(e){}}}
+ }else if(pw=='post')post();
+ else if(--pwT<=0){if(pw=='off')startPost();else if(pw=='hold')pw='dead'}
+ if(pw=='off'||pw=='dead'){px.fill(0xFF000000);cx.putImageData(img,0,0)}else draw(fr);
+ fr++},1000/30);
 </script>
 </body>
 </html>
